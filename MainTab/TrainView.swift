@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 
 // 【本次更新】可点击直接填写数值的字段标识（时速/坡度/时长）
 // 用于统一驱动「点击数值 → 弹出输入框 → 确认写入」的交互流程
@@ -31,7 +32,13 @@ struct TrainView: View {
     @State private var cardioDurationMinutes: Int = 30
 
     // Training log
-    @State private var trainingLog: [TrainingRecordModel] = []
+    // 【UI 02｜更新】与摘要共享动作列表。周历仅今天读取补剂、饮食两页共用的饮水量。
+    @Binding var trainingLog: [TrainingRecordModel]
+    var day = Date()
+    @EnvironmentObject private var creatineManager: GlobalCreatineManager
+    @AppStorage(AccountScopedStore.scopedKey("dailyWaterIntake_v1")) private var currentWater: Double = 0
+    @State private var enteringWorkout = false
+    @State private var demoSamples: [Int] = []
     // 【网络层对接】训练记录持久化 Key
     private let trainingLogStorageKey = "trainingLog_v1"
     // 【本次新增｜训练记录删除】长按删除的状态：目标记录 + 二次确认弹窗控制
@@ -114,22 +121,37 @@ struct TrainView: View {
     typealias AerobicSubType = WorkoutClassificationService.AerobicSubType
 
     var body: some View {
-        // 【UI 01｜更新】近七天训练记录和睡眠、月历入口前置。保留有氧授权与原有风险提示。
+        // 【UI 02｜更新】首屏先看训练进度和今日动作。原表单在本页按需展开，保留全部风险提示入口。
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    FitHeading(title: "训练") {
-                        FitIconButton(title: "睡眠恢复", icon: "moon.zzz") { showSleepRecovery = true }
+                VStack(alignment: .leading, spacing: 16) {
+                    FitHeading(title: "训练", date: nil) {
                         FitIconButton(title: "训练日历", icon: "calendar") { showTrainingCalendar = true }
+                        FitIconButton(title: "睡眠恢复", icon: "moon") { showSleepRecovery = true }
                     }
                     Button { showTrainingCalendar = true } label: {
-                        TrainingWeekView(records: trainingLog)
+                        TrainingWeekView(records: trainingLog, day: day, water: currentWater,
+                                         waterTarget: creatineManager.waterTargetLiters)
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("打开月度训练日历")
-                    trainingTypePicker
-                    trainingInputCard
-                    quickLogButton
+                    trainingSummary
+                    if enteringWorkout {
+                        FitRow {
+                            Text("记录训练").font(.title2.bold())
+                        } trailing: {
+                            Button("收起") { enteringWorkout = false }
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        trainingTypePicker
+                        trainingInputCard
+                        quickLogButton
+                    } else {
+                        Button { enteringWorkout = true } label: {
+                            Label("记录训练", systemImage: "plus")
+                        }
+                        .buttonStyle(FitPrimaryButtonStyle())
+                    }
                     trainingLogSection
                     bottomDisclaimer
                 }
@@ -139,6 +161,15 @@ struct TrainView: View {
             .background(AppleGlassStyle.groupedBackground)
             .toolbar(.hidden, for: .navigationBar)
         }
+        .sensoryFeedback(.success, trigger: trainingFeedback)
+        .onChange(of: enteringWorkout) { _, open in
+            if !open { stopHrSimulation() }
+        }
+        .onDisappear {
+            stopHrSimulation()
+            demoSamples.removeAll()
+        }
+        .onChange(of: day) { _, _ in demoSamples.removeAll() }
         // 【解耦改动】药物风险校验从 GlobalViewManager 迁移至 DrugRiskService
         .onAppear {
             Task {
@@ -196,6 +227,40 @@ struct TrainView: View {
         }
     }
 
+    // 【UI 02｜更新】只汇总今天的动作。没有心率样本时展示实际记录时间分布，不绘制虚构的心率曲线。
+    private var trainingSummary: some View {
+        let records = todayTrainingLog
+        let activity = FitActivity(records: records)
+        let cardio = records.contains { $0.trainingType == .cardio }
+        let label = activity.hasStrength && cardio ? "混合训练" : records.first?.trainingType.rawValue ?? "今日训练"
+        return VStack(alignment: .leading, spacing: 12) {
+            Label(label, systemImage: cardio ? "figure.run" : "figure.strengthtraining.traditional")
+                .font(.title2.bold())
+                .foregroundStyle(AppleGlassStyle.accent)
+            FitRow {
+                Text("\(activity.minutes, specifier: "%.0f") 分钟")
+                    .foregroundStyle(AppleGlassStyle.accent)
+            } trailing: {
+                Text("\(activity.energy, specifier: "%.0f") 千卡")
+                    .foregroundStyle(AppleGlassStyle.move)
+            }
+            .font(.system(.title, design: .rounded).bold())
+            .monospacedDigit()
+            if !demoSamples.isEmpty && hrAuthorizationGranted && trainingType == .cardio {
+                DemoHeartStrip(samples: demoSamples)
+            } else if activity.energy > 0 {
+                Text("估算消耗 · 按记录时间").font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+                FitHourlyEnergy(hours: FitHourlyEnergy.buckets(records.map { ($0.createdAt, $0.estimatedKcal) }),
+                                color: AppleGlassStyle.move, label: "估算消耗")
+            }
+            if activity.hasStrength {
+                Text("力量训练时长按每组约 2 分钟估算。")
+                    .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            }
+        }
+        .fitCard()
+    }
+
     // MARK: - Training Type Picker
     private var trainingTypePicker: some View {
         // 【动作搜索】中间 Binding：仅用户手动切换时置位手动调整标记（程序联动直接写 trainingType，不触发）
@@ -211,6 +276,9 @@ struct TrainView: View {
             }
         }
         .pickerStyle(.segmented)
+        .onAppear {
+            if trainingType == .cardio && hrAuthorizationGranted { startHrSimulation() }
+        }
         // 【本次更新】训练类型切换时启停模拟心率监测：选中有氧即请求开启（未授权先弹授权页），切回力量即停止
         .onChange(of: trainingType) { _, newType in
             if newType == .cardio {
@@ -913,6 +981,7 @@ struct TrainView: View {
     private func startHrSimulation() {
         guard !isHrMonitoring else { return }
         isHrMonitoring = true
+        demoSamples.removeAll(keepingCapacity: true)
         simulatedHR = 95 + Int.random(in: -5...10)
         hrTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
             tickHrSimulation()
@@ -948,6 +1017,9 @@ struct TrainView: View {
         let noise = Double.random(in: -3...3)               // 小幅随机波动
         let target = 60.0 + intensityBoost + drift + noise
         simulatedHR = Int(min(max(target, 60), 190))
+        // 【UI 02｜更新】仅保留本次演示的最近 30 个样本，绘图用，不进入记录与同步请求。
+        demoSamples.append(simulatedHR)
+        if demoSamples.count > 30 { demoSamples.removeFirst() }
 
         // 区间累计（仅在有氧板块内统计）
         let pct = hrPercentOfMax
@@ -1288,12 +1360,15 @@ struct TrainView: View {
                 await syncToBackend()
             }
             resetInputFields()
+            // 【UI 02｜修正】收起表单前清掉搜索建议，避免再次展开时仍显示上一次匹配。
+            workoutSearchResults = []
+            userManuallyAdjusted = false
+            enteringWorkout = false
             trainingFeedback += 1
         } label: {
             Label("记录本次训练", systemImage: "checkmark")
         }
         .buttonStyle(FitPrimaryButtonStyle())
-        .sensoryFeedback(.success, trigger: trainingFeedback)
         .disabled(strengthExerciseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
@@ -1303,25 +1378,27 @@ struct TrainView: View {
     // 此板块通过 todayTrainingLog 过滤，只显示当日记录，实现"只记录当天训练"的产品要求。
     private var trainingLogSection: some View {
         let records = todayTrainingLog
-        return VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            if !records.isEmpty {
-                Text("今日训练记录（\(records.count)）")
-                    .font(.headline)
-                    .foregroundStyle(AppleGlassStyle.textPrimary)
-            } else {
-                FitEmptyState(icon: "dumbbell", title: "今天还没有训练记录", detail: "记录动作后，这里会显示今天的训练。")
+        return VStack(alignment: .leading, spacing: 12) {
+            FitRow {
+                Text("今日动作").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            } trailing: {
+                Text("\(records.count) 项").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
             }
-            // 仅遍历展示今天的训练记录（当日新记录插入 trainingLog 后会自动出现在此列表）
-            ForEach(records) { record in
-                TrainingLogRow(record: record)
-                    // 【本次新增｜训练记录删除】长按弹出操作菜单：删除此记录
-                    .contextMenu {
-                        Button(role: .destructive) {
-                            pendingDeleteTraining = record
-                        } label: {
-                            Label("删除此记录", systemImage: "trash")
-                        }
+            if records.isEmpty {
+                FitEmptyState(icon: "dumbbell", title: "今天还没有训练记录", detail: "点「记录训练」添加力量或有氧动作。")
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(records) { record in
+                        if record.id != records.first?.id { Divider().padding(.leading, 52) }
+                        TrainingLogRow(record: record)
+                            .contextMenu {
+                                Button(role: .destructive) { pendingDeleteTraining = record } label: {
+                                    Label("删除此记录", systemImage: "trash")
+                                }
+                            }
                     }
+                }
+                .padding(.horizontal, 14).fitCard(padding: 0)
             }
         }
     }
@@ -1343,11 +1420,8 @@ struct TrainView: View {
     /// 从全部训练记录中筛出「今天」的记录（按日历日比较，非24小时滚动窗口），
     /// 用于训练记录板块只展示当天数据；日历板块仍使用全量 trainingLog。
     private var todayTrainingLog: [TrainingRecordModel] {
-        let todayStart = Calendar.current.startOfDay(for: Date())
-        let todayEnd = Calendar.current.date(byAdding: .day, value: 1, to: todayStart) ?? Date()
-        return trainingLog.filter { record in
-            record.createdAt >= todayStart && record.createdAt < todayEnd
-        }
+        let calendar = Calendar.current
+        return trainingLog.filter { calendar.isDate($0.createdAt, inSameDayAs: day) }
     }
 
     // MARK: - Bottom Disclaimer
@@ -1505,76 +1579,44 @@ struct TrainView: View {
 struct TrainingLogRow: View {
     let record: TrainingRecordModel
 
+    // 【UI 02｜更新】按动作紧凑排列，保留时间、负重、细分肌群和备注。
     var body: some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            HStack {
-                Image(systemName: record.trainingType == .strength ? "dumbbell.fill" : "figure.run")
-                    .foregroundStyle(record.trainingType == .strength ? .orange : .teal)
-                Text(record.exerciseName)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(AppleGlassStyle.textPrimary)
-                Spacer()
-                Text(formattedDate)
-                    .font(.caption2)
-                    .foregroundStyle(AppleGlassStyle.textTertiary)
-            }
-
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                if record.trainingType == .strength {
-                    Text("\(record.sets)组 x \(record.reps)次").font(.caption)
-                    if record.weightKg > 0 {
-                        Text(String(format: "%.0fkg", record.weightKg)).font(.caption)
+        let strength = record.trainingType == .strength
+        return VStack(alignment: .leading, spacing: 5) {
+            FitRow {
+                HStack(spacing: 12) {
+                    FitBadge(icon: strength ? "dumbbell.fill" : "figure.run", color: AppleGlassStyle.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(record.exerciseName).font(.headline)
+                        Text("\(record.createdAt, style: .time) · \(record.estimatedKcal, specifier: "%.0f") 千卡")
+                            .font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
                     }
-                } else {
-                    Text("\(record.durationMinutes)分钟").font(.caption)
                 }
-                if record.estimatedKcal > 0 {
-                    Text(String(format: "%.0f kcal", record.estimatedKcal))
-                        .font(.caption).foregroundStyle(.orange)
+            } trailing: {
+                VStack(alignment: .trailing, spacing: 3) {
+                    if strength {
+                        Text("\(record.sets) 组 × \(record.reps) 次")
+                        if record.weightKg > 0 { Text("\(record.weightKg.formatted()) kg").font(.caption) }
+                    } else {
+                        Text("\(record.durationMinutes) 分钟")
+                    }
                 }
+                .font(.subheadline.weight(.medium)).foregroundStyle(AppleGlassStyle.textSecondary)
             }
-            .foregroundStyle(AppleGlassStyle.textSecondary)
-
             if !record.muscleGroups.isEmpty {
-                muscleGroupTags
+                Text(record.muscleGroups.map(\.displayName).sorted().joined(separator: " · "))
+                    .font(.footnote).foregroundStyle(AppleGlassStyle.accent)
             }
-            // 新增：展示已选二级细分肌群
             if let subs = record.targetSubMuscleGroups, !subs.isEmpty {
-                Text("细分：\(subs.joined(separator: " · "))")
-                    .font(.caption2)
-                    .foregroundStyle(AppleGlassStyle.accent)
-                    .padding(.top, 2)
+                Text("细分：\(subs.joined(separator: " · "))").font(.footnote)
             }
             if !record.notes.isEmpty {
-                Text(record.notes)
-                    .font(.caption2)
-                    .foregroundStyle(AppleGlassStyle.textTertiary)
-                    .lineLimit(2)
+                Text(record.notes).font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
             }
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-    }
-
-    private var muscleGroupTags: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: AppleGlassStyle.spacingXS) {
-                ForEach(Array(record.muscleGroups)) { group in
-                    Text(group.rawValue)
-                        .font(.caption2)
-                        .foregroundStyle(group.color)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(group.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                }
-            }
-        }
-    }
-
-    private var formattedDate: String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MM/dd HH:mm"
-        return formatter.string(from: record.createdAt)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -1763,52 +1805,65 @@ struct TFCCWristRiskAlertView: View {
     }
 }
 
-// 【UI 01｜更新】按自然日展示最近七天的训练，勾选表示当天有记录。点击整块可进入月历。
+// 【UI 02｜更新】七天按自然日聚合，今天高亮。没有历史饮水序列的日期只显示训练两环。
 private struct TrainingWeekView: View {
     let records: [TrainingRecordModel]
+    let day: Date
+    let water: Double
+    let waterTarget: Double
 
     var body: some View {
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
-        let days = (-6...0).compactMap { calendar.date(byAdding: .day, value: $0, to: today) }
-        let trained = Set(records.map { calendar.startOfDay(for: $0.createdAt) })
-        let count = days.filter { trained.contains($0) }.count
-        let todayCount = records.filter { calendar.isDate($0.createdAt, inSameDayAs: today) }.count
-        return VStack(alignment: .leading, spacing: 16) {
-            FitRow {
-                Text("近 7 天训练 \(count) 天").font(.title3.bold())
-            } trailing: {
-                Label("今日 \(todayCount) 条", systemImage: "calendar")
-                    .font(.subheadline).foregroundStyle(AppleGlassStyle.mint)
+        let week = FitActivity.week(ending: day, records: records)
+        return HStack(spacing: 3) {
+            ForEach(week, id: \.date) { item in
+                let today = Calendar.current.isDate(item.date, inSameDayAs: day)
+                VStack(spacing: 7) {
+                    Text(item.date, format: .dateTime.weekday(.narrow).locale(Locale(identifier: "zh_CN")))
+                        .font(.subheadline.weight(.semibold))
+                    FitActivityRings(activity: item.activity, water: today ? water : nil, waterTarget: waterTarget)
+                        .frame(maxWidth: 38).padding(.horizontal, 3)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(today ? AppleGlassStyle.inset : Color.clear, in: RoundedRectangle(cornerRadius: 15))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("\(item.date, style: .date)，估算消耗 \(item.activity.energy, specifier: "%.0f") 千卡，训练约 \(item.activity.minutes, specifier: "%.0f") 分钟"))
             }
-            HStack(spacing: 3) {
-                ForEach(days, id: \.self) { day in
-                    let active = trained.contains(day)
-                    VStack(spacing: 8) {
-                        Text(day == today ? "今" : day.formatted(.dateTime.weekday(.narrow).locale(Locale(identifier: "zh_CN"))))
-                            .font(.footnote).foregroundStyle(.white.opacity(0.82))
-                        ZStack {
-                            Circle().fill(active ? AppleGlassStyle.mint : Color.white.opacity(0.10))
-                            if active {
-                                Image(systemName: "checkmark").font(.footnote.bold()).foregroundStyle(AppleGlassStyle.ink)
-                            } else {
-                                Text("\(calendar.component(.day, from: day))").font(.footnote.weight(.medium))
-                            }
-                        }
-                        .frame(maxWidth: 34).aspectRatio(1, contentMode: .fit)
-                        .overlay(Circle().strokeBorder(day == today ? AppleGlassStyle.mint : Color.clear, lineWidth: 2))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(day.formatted(date: .abbreviated, time: .omitted))，\(active ? "有训练" : "无记录")")
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        .contentShape(Rectangle())
+    }
+}
+
+// 【UI 02｜更新】沿用有氧演示的授权状态。这里的点只来自模拟计时器，不代表手表测量值。
+private struct DemoHeartStrip: View {
+    let samples: [Int]
+
+    var body: some View {
+        let mean = samples.reduce(0, +) / max(samples.count, 1)
+        let low = (samples.min() ?? mean) - 4
+        let high = (samples.max() ?? mean) + 4
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("模拟心率 · \(samples.count) 个样本平均 \(mean) 次/分", systemImage: "heart.fill")
+                .font(.subheadline.weight(.semibold))
+            Chart {
+                ForEach(samples.indices, id: \.self) { index in
+                    PointMark(x: .value("秒", index), y: .value("模拟心率", samples[index]))
+                        .symbol { Capsule().fill(AppleGlassStyle.move).frame(width: 5, height: 14) }
                 }
             }
-            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+            .chartXScale(domain: -1...30)
+            .chartYScale(domain: low...high)
+            .chartXAxis(.hidden)
+            .chartYAxis(.hidden)
+            .frame(height: 54)
+            .padding(.vertical, 7)
+            .accessibilityHidden(true)
         }
-        .fitHero()
     }
 }
 
 #Preview {
-    TrainView()
+    TrainView(trainingLog: .constant([]))
+        .environmentObject(GlobalCreatineManager.shared)
 }

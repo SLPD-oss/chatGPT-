@@ -48,29 +48,11 @@ struct MedicineView: View {
             // 【UI 01｜修正】移除按滚动距离无限上移的固定栏，改为只吸顶筛选行，横屏也能读完列表。
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12, pinnedViews: [.sectionHeaders]) {
+                    // 【UI 02｜更新】加号只用于登记，删除全部收进清单菜单，保留单条和批量操作的确认。
                     FitHeading(title: "用药记录") {
-                        Button { showAddSheet = true } label: {
-                            Label("添加", systemImage: "plus")
-                                .font(.subheadline.bold()).padding(.horizontal, 16).frame(minHeight: 44)
-                                .foregroundStyle(AppleGlassStyle.onAction)
-                                .background(AppleGlassStyle.action, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        if !drugOnlyRecords.isEmpty {
-                            Menu {
-                                Button(role: .destructive) { showClearAllConfirm = true } label: {
-                                    Label("删除全部用药记录", systemImage: "trash")
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis").frame(width: 44, height: 44)
-                                    .background(AppleGlassStyle.background, in: Circle())
-                            }
-                            .accessibilityLabel("管理用药记录")
-                        }
+                        FitIconButton(title: "添加用药记录", icon: "plus", filled: true) { showAddSheet = true }
                     }
-                    if !drugOnlyRecords.isEmpty || !search.isEmpty {
-                        searchBar
-                    }
+                    searchBar
                     Section {
                         recordListView
                         bottomDisclaimer
@@ -164,7 +146,7 @@ struct MedicineView: View {
     private var searchBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(AppleGlassStyle.textSecondary)
-            TextField("搜索已记录的药品", text: $search)
+            TextField("搜索药品", text: $search)
                 .submitLabel(.search)
             if !search.isEmpty {
                 Button { search = "" } label: {
@@ -195,9 +177,26 @@ struct MedicineView: View {
     @ViewBuilder
     private var recordListView: some View {
         let records = filteredRecords
+        if !drugOnlyRecords.isEmpty {
+            FitRow {
+                Text("药品清单").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            } trailing: {
+                HStack(spacing: 4) {
+                    Text("\(records.count) 项").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+                    Menu {
+                        Button(role: .destructive) { showClearAllConfirm = true } label: {
+                            Label("删除全部用药记录", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("管理用药记录")
+                }
+            }
+        }
         if records.isEmpty {
             if drugOnlyRecords.isEmpty {
-                FitEmptyState(icon: "cross.case", title: "暂无用药记录", detail: "点「添加」记录医生指导下使用的药品。")
+                FitEmptyState(icon: "cross.case", title: "暂无用药记录", detail: "点右上角加号记录医生指导下使用的药品。")
             } else {
                 FitEmptyState(icon: "magnifyingglass", title: "没有匹配的记录", detail: "换个药名，或查看其他状态的记录。")
                 Button("重置筛选") {
@@ -207,19 +206,22 @@ struct MedicineView: View {
                 .frame(maxWidth: .infinity, minHeight: 44)
             }
         } else {
-            Text("共 \(records.count) 条").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
-            ForEach(records) { record in
-                Button { selectedRecordForAction = record } label: {
-                    DrugRecordRow(record: record)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("查看详情或修改记录状态")
-                .contextMenu {
-                    Button(role: .destructive) { pendingDelete = record } label: {
-                        Label("删除此记录", systemImage: "trash")
+            LazyVStack(spacing: 0) {
+                ForEach(records) { record in
+                    if record.id != records.first?.id { Divider().padding(.leading, 52) }
+                    Button { selectedRecordForAction = record } label: {
+                        DrugRecordRow(record: record)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("查看详情或修改记录状态")
+                    .contextMenu {
+                        Button(role: .destructive) { pendingDelete = record } label: {
+                            Label("删除此记录", systemImage: "trash")
+                        }
                     }
                 }
             }
+            .padding(.horizontal, 16).fitCard(padding: 0)
         }
     }
 
@@ -320,33 +322,39 @@ private extension DrugCategory {
 struct DrugRecordRow: View {
     let record: DrugRecordModel
 
+    // 【UI 02｜更新】展示录入时间和文字状态，不把用药做成达成目标。日期使用同步时保留的 createdAt。
     var body: some View {
         FitRow {
-            VStack(alignment: .leading, spacing: 8) {
-                Label(record.drugName, systemImage: record.category.systemImage).font(.headline)
-                Text(record.category.recordLabel).font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
-                if !record.dosage.isEmpty || !record.frequency.isEmpty {
-                    Text([record.dosage.isEmpty ? "" : "\(record.dosage) \(record.unit)", record.frequency]
-                        .filter { !$0.isEmpty }.joined(separator: " · "))
+            HStack(spacing: 12) {
+                FitBadge(icon: record.category.systemImage,
+                         color: record.status == .viewing ? AppleGlassStyle.water : statusColor)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(record.drugName).font(.headline)
+                    Text("\(record.createdAt, format: .dateTime.month().day()) · \(record.category.recordLabel)")
                         .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+                    if !record.dosage.isEmpty || !record.frequency.isEmpty {
+                        Text([record.dosage.isEmpty ? "" : "\(record.dosage) \(record.unit)", record.frequency]
+                            .filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+                    }
                 }
             }
         } trailing: {
-            HStack {
+            HStack(spacing: 10) {
                 Text(record.status.rawValue)
-                    .font(.footnote.bold()).foregroundStyle(statusColor)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(statusColor.opacity(0.1), in: Capsule())
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
+                    .font(.footnote.bold()).foregroundStyle(AppleGlassStyle.onAction)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(statusColor, in: Capsule())
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(AppleGlassStyle.textSecondary)
             }
         }
-        .fitCard()
+        .padding(.vertical, 16)
         .contentShape(Rectangle())
     }
 
     private var statusColor: Color {
         switch record.status {
-        case .viewing: return AppleGlassStyle.accent
+        case .viewing: return AppleGlassStyle.mint
         case .syncing: return AppleGlassStyle.amber
         case .stopped: return AppleGlassStyle.textSecondary
         }

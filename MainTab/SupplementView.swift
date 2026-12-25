@@ -9,6 +9,13 @@ import SwiftUI
 struct SupplementView: View {
 
     @Binding var bodyData: BodyDataModel
+    // 【UI 02｜更新】今日摘要按训练记录、肌酸联动目标和现有饮水记录展示三环。
+    var day = Date()
+    var activity = FitActivity(records: [])
+    var openProfile: () -> Void = {}
+    @State private var editingSupplements = false
+    @State private var addingWater = false
+    @State private var waterFeedback = 0
     @StateObject private var identityVM = GlobalViewManager.shared
     // 【修复肌酸饮水单次同步BUG｜改动业务：注入全局响应式肌酸单例，替代页面本地肌酸变量】
     @EnvironmentObject var creatineManager: GlobalCreatineManager
@@ -80,12 +87,14 @@ struct SupplementView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                FitHeading(title: "量化补充") {
-                    FitIconButton(title: "查看补剂说明", icon: "info.circle") { showNotes = true }
+            VStack(alignment: .leading, spacing: 14) {
+                FitHeading(title: "今日摘要", date: day) {
+                    Button(action: openProfile) { FitMonogram() }
+                        .buttonStyle(.plain).accessibilityLabel("打开我的")
                 }
-                waterIntakeCard
+                activityCard
                 supplementTrackingSection
+                waterActions
                 ComplianceText(text: ComplianceText.supplementDisclaimer)
                 calorieDeficitCard
                 DisclosureGroup {
@@ -111,6 +120,16 @@ struct SupplementView: View {
             .fitPage()
         }
         .background(AppleGlassStyle.groupedBackground)
+        // 【UI 02｜更新】只有确认后才累加，手势关闭、取消和切换杯量都不会触发保存。
+        .sheet(isPresented: $addingWater) {
+            WaterEntrySheet(current: waterIntakeTodayL, target: creatineManager.waterTargetLiters) { total in
+                waterIntakeTodayL = total
+                saveSupplementIntake()
+                waterFeedback += 1
+                addingWater = false
+            }
+        }
+        .sensoryFeedback(.success, trigger: waterFeedback)
         .sheet(isPresented: $editingWater) { waterEditor }
         .sheet(isPresented: $showNotes) { supplementNotes }
         //【修复数据读取逻辑】每次进入页面从UserDefaults读取最新身体数据，与BodyDataInputView/MineView联动
@@ -177,31 +196,87 @@ struct SupplementView: View {
         }
     }
 
-    // 【UI 01｜更新】四种补剂共用同一行布局，步长标注和实际写入共用同一个数值。
-    // 肌酸仍由单例读写，保留跨页饮水目标联动；其余三项沿用原存储。
-    private var supplementTrackingSection: some View {
-        let count = [proteinPowderG, creatineManager.todayCreatineGrams, vitaminD3Mcg, fishOilMg]
-            .filter { $0 > 0 }.count
-        return VStack(spacing: 12) {
-            FitRow {
-                Text("补剂记录").font(.title3.bold()).accessibilityAddTraits(.isHeader)
-            } trailing: {
-                Text("已记录 \(count) / 4 种").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+    // 【UI 02｜更新】小屏和大字号自动将读数放在圆环下方，保证单位与目标可读。
+    private var activityCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("每日进度").font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                FitIconButton(title: "圆环与补剂说明", icon: "info.circle") { showNotes = true }
             }
-            VStack(spacing: 12) {
-                supplementRow("蛋白粉", icon: "takeoutbag.and.cup.and.straw.fill", color: AppleGlassStyle.ocean,
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) {
+                    progressRings.frame(width: 164, height: 164)
+                    activityValues.fixedSize(horizontal: true, vertical: false)
+                }
+                HStack(spacing: 12) {
+                    progressRings.frame(width: 128, height: 128)
+                    activityValues.fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(spacing: 18) {
+                    progressRings.frame(maxWidth: 186)
+                    activityValues
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 18)
+        .fitCard(padding: 0)
+    }
+
+    private var progressRings: some View {
+        FitActivityRings(activity: activity, water: waterIntakeTodayL,
+                         waterTarget: creatineManager.waterTargetLiters, showsArrows: true)
+    }
+
+    private var activityValues: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            activityValue("活动消耗 · 估算", value: activity.energy, target: FitActivity.energyScale,
+                          unit: "千卡", color: AppleGlassStyle.move)
+            activityValue(activity.hasStrength ? "训练时长 · 估算" : "训练时长", value: activity.minutes,
+                          target: FitActivity.minutesScale, unit: "分钟", color: AppleGlassStyle.accent)
+            activityValue(creatineManager.todayCreatineGrams > 0 ? "饮水 · 肌酸适配" : "饮水",
+                          value: waterIntakeTodayL, target: creatineManager.waterTargetLiters,
+                          unit: "升", color: AppleGlassStyle.water, digits: 3)
+        }
+    }
+
+    private func activityValue(_ name: String, value: Double, target: Double, unit: String,
+                               color: Color, digits: Int = 0) -> some View {
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...digits))
+        return VStack(alignment: .leading, spacing: 1) {
+            Text(name).font(.footnote.weight(.semibold))
+            (Text("\(value.formatted(format))/\(target.formatted(format))").font(.system(.title3, design: .rounded).bold())
+             + Text(" \(unit)").font(.subheadline.bold()))
+                .foregroundStyle(color).monospacedDigit()
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // 【UI 02｜更新】四项补剂放进同一张清单。平时点加号按原步长记录，编辑时可减量和查看参考值。
+    private var supplementTrackingSection: some View {
+        VStack(spacing: 4) {
+            FitRow {
+                Text("补剂记录").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            } trailing: {
+                Button(editingSupplements ? "完成" : "编辑") { editingSupplements.toggle() }
+                    .font(.headline).frame(minWidth: 44, minHeight: 44)
+            }
+            VStack(spacing: 0) {
+                supplementRow("蛋白粉", icon: "takeoutbag.and.cup.and.straw.fill", color: AppleGlassStyle.move,
                               amount: $proteinPowderG, target: proteinPowderTarget, step: 5, unit: "g")
-                Divider()
-                supplementRow("肌酸", icon: "bolt.fill", color: AppleGlassStyle.amber,
+                Divider().padding(.leading, 52)
+                supplementRow("肌酸", icon: "bolt.fill", color: AppleGlassStyle.accent,
                               amount: creatineBinding, target: creatineTarget, step: 1, unit: "g")
-                Divider()
-                supplementRow("维生素 D3", icon: "sun.max.fill", color: AppleGlassStyle.iris,
+                Divider().padding(.leading, 52)
+                supplementRow("维生素 D3", icon: "sun.max.fill", color: AppleGlassStyle.amber,
                               amount: $vitaminD3Mcg, target: vitaminD3Target, step: 5, unit: "μg")
-                Divider()
-                supplementRow("鱼油", icon: "drop.fill", color: AppleGlassStyle.accent,
+                Divider().padding(.leading, 52)
+                supplementRow("鱼油", icon: "fish.fill", color: AppleGlassStyle.water,
                               amount: $fishOilMg, target: fishOilTarget, step: 250, unit: "mg")
             }
-            .fitCard()
+            .padding(.horizontal, 14).padding(.vertical, 4)
+            .fitCard(padding: 0)
         }
     }
 
@@ -219,41 +294,56 @@ struct SupplementView: View {
         let increment = "\(Int(step)) \(unit)"
         let goal = target > 0 ? target.formatted(.number.precision(.fractionLength(0...1))) : "—"
         return FitRow {
-            HStack(spacing: 10) {
-                Image(systemName: icon).font(.headline).foregroundStyle(color)
-                    .frame(width: 38, height: 38)
-                    .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 13))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(title).font(.body.weight(.semibold))
-                    Text("\(current.formatted()) / \(goal) \(unit)")
+            HStack(spacing: 12) {
+                FitBadge(icon: icon, color: color)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline)
+                    Text(editingSupplements ? "\(current.formatted()) / \(goal) \(unit)" : "\(current.formatted()) \(unit)")
                         .font(.subheadline.monospacedDigit()).foregroundStyle(AppleGlassStyle.textSecondary)
-                    FitMeter(value: current, target: target, color: color)
                 }
-                .frame(minWidth: 94, alignment: .leading)
             }
             .accessibilityElement(children: .combine)
         } trailing: {
             HStack(spacing: 6) {
-                FitStepButton(label: "\(title) 减少 \(increment)", plus: false) {
-                    amount.wrappedValue = max(0, amount.wrappedValue - step)
-                    saveSupplementIntake()
+                if editingSupplements {
+                    FitStepButton(label: "\(title) 减少 \(increment)", plus: false) {
+                        amount.wrappedValue = max(0, amount.wrappedValue - step)
+                        saveSupplementIntake()
+                    }
+                    .disabled(current <= 0)
                 }
-                .disabled(current <= 0)
-                FitStepButton(label: "\(title) 增加 \(increment)", plus: true, amount: increment) {
+                Button {
                     amount.wrappedValue += step
                     saveSupplementIntake()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus").font(.headline)
+                        if editingSupplements { Text(increment).font(.footnote.bold()) }
+                    }
+                    .foregroundStyle(AppleGlassStyle.accent)
+                    .padding(.horizontal, 10).frame(minWidth: 34, minHeight: 34)
+                    .background(AppleGlassStyle.inset, in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(title) 增加 \(increment)")
             }
         }
+        .padding(.vertical, 5)
     }
 
     // 【UI 01｜更新】说明从小字号截断的卡片迁至可滚动面板，首屏保留免责声明。
     private var supplementNotes: some View {
         NavigationStack {
             List {
-                Section("读数方式") {
-                    Text("左侧是已记录的摄入量，右侧是每日参考量。加号旁的数字是单次记录量，可用减号撤回。")
+                Section("每日进度") {
+                    Text("活动消耗和训练时长只汇总当天已记录的动作。力量训练按每组约 2 分钟估算，有氧训练使用录入时长。")
+                    Text("\(FitActivity.energyScale, specifier: "%.0f") 千卡和 \(FitActivity.minutesScale, specifier: "%.0f") 分钟仅作圆环的显示刻度，不代表个人训练建议。")
+                    Text(creatineManager.waterDescText)
+                    Text("饮水和补剂保留上次记录。跨日后可用「修改总量」或「编辑」调整。")
+                }
+                Section("补剂记录") {
+                    Text("点加号记录一次。点「编辑」可查看每日参考量和单次记录量，或用减号撤回。")
                     Text("记录肌酸后，补剂和饮食页面会同步调整饮水参考量。")
                 }
                 Section("记录说明") {
@@ -264,7 +354,7 @@ struct SupplementView: View {
                 }
                 ComplianceText(text: ComplianceText.supplementDisclaimer)
             }
-            .navigationTitle("补剂说明")
+            .navigationTitle("圆环与补剂说明")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { showNotes = false } }
         }
@@ -460,44 +550,28 @@ struct SupplementView: View {
         }
     }
 
-    // 【UI 01｜更新】快捷记录一杯水，或修改总量；所有写入仍通过原有共享 key。
-    private var waterIntakeCard: some View {
-        let target = creatineManager.waterTargetLiters
-        return FitRow {
-            VStack(alignment: .leading, spacing: 10) {
-                Label(creatineManager.todayCreatineGrams > 0 ? "饮水 · 肌酸适配" : "饮水记录",
-                      systemImage: "drop")
-                    .font(.subheadline.weight(.medium)).foregroundStyle(AppleGlassStyle.mint)
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(waterIntakeTodayL, format: .number.precision(.fractionLength(0...3)))
-                        .font(.system(.largeTitle, design: .rounded).bold())
-                    Text("/ \(target, specifier: "%.1f") L").font(.headline).foregroundStyle(.white.opacity(0.82))
-                }
-                .monospacedDigit()
-                HStack(spacing: 12) {
-                    Button {
-                        waterIntakeTodayL += 0.25
-                        saveSupplementIntake()
-                    } label: {
-                        Label("250 mL", systemImage: "plus")
-                            .font(.subheadline.bold()).foregroundStyle(AppleGlassStyle.ink)
-                            .padding(.horizontal, 12).frame(minHeight: 44)
-                            .background(AppleGlassStyle.mint, in: Capsule())
-                    }
-                    .accessibilityLabel("增加 250 毫升饮水")
-                    Button("修改") {
-                        waterDraft = waterIntakeTodayL.formatted(.number.grouping(.never).precision(.fractionLength(0...3)))
-                        editingWater = true
-                    }
-                    .font(.subheadline.bold()).frame(minWidth: 44, minHeight: 44)
-                    .accessibilityLabel("修改饮水总量")
-                }
-                .buttonStyle(.plain)
+    // 【UI 02｜更新】新增一杯与直接修改总量分开，保留原有手动纠错入口。
+    private var waterActions: some View {
+        HStack(spacing: 0) {
+            Button { addingWater = true } label: {
+                Label("记录饮水", systemImage: "drop")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 46)
+                    .contentShape(Rectangle())
             }
-        } trailing: {
-            FitRing(icon: "drop.fill", value: waterIntakeTodayL, target: target)
+            Divider().frame(height: 22)
+            Button {
+                waterDraft = waterIntakeTodayL.formatted(.number.grouping(.never).precision(.fractionLength(0...3)))
+                editingWater = true
+            } label: {
+                Text("修改总量").font(.subheadline.bold())
+                    .padding(.horizontal, 16).frame(minHeight: 46)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("修改饮水总量")
         }
-        .fitHero()
+        .buttonStyle(.plain)
+        .foregroundStyle(AppleGlassStyle.water)
+        .background(AppleGlassStyle.water.opacity(0.15), in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var waterEditor: some View {
@@ -546,6 +620,92 @@ struct SupplementView: View {
     }
 }
 
+// 【UI 02｜更新】饮水面板只编辑毫升草稿，预览和保存共用同一个换算结果。
+private struct WaterEntrySheet: View {
+    let current: Double
+    let target: Double
+    let save: (Double) -> Void
+
+    @State private var milliliters = 250
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    private var total: Double { current + Double(milliliters) / 1000 }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                // 【UI 02｜修正】标题两侧留出关闭按钮宽度。较大辅助字号时杯量选择改为纵排。
+                Text("记录饮水").font(.title2.bold())
+                    .multilineTextAlignment(.center).padding(.horizontal, 48)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .overlay(alignment: .trailing) {
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark").font(.headline)
+                                .foregroundStyle(AppleGlassStyle.textSecondary)
+                                .frame(width: 36, height: 36)
+                                .background(AppleGlassStyle.inset, in: Circle())
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("取消记录")
+                    }
+                Image(systemName: "drop").font(.system(size: 48, weight: .bold))
+                    .foregroundStyle(AppleGlassStyle.water).accessibilityHidden(true)
+                HStack {
+                    adjustButton(adding: false)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("\(milliliters)").font(.system(size: 46, weight: .bold, design: .rounded))
+                            .foregroundStyle(AppleGlassStyle.water).monospacedDigit()
+                        Text("mL").font(.title3.bold())
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.55)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityElement(children: .combine)
+                    adjustButton(adding: true)
+                }
+                let presets = textSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+                presets {
+                    ForEach([150, 250, 500], id: \.self) { amount in
+                        let selected = amount == milliliters
+                        Button { milliliters = amount } label: {
+                            Text("\(amount) mL").font(.subheadline.bold())
+                                .foregroundStyle(selected ? AppleGlassStyle.onAction : AppleGlassStyle.textPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(selected ? AppleGlassStyle.water : AppleGlassStyle.inset, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("记录后 \(total.formatted(.number.precision(.fractionLength(0...3)))) / \(target.formatted()) 升")
+                        .font(.subheadline.weight(.semibold)).monospacedDigit()
+                    FitMeter(value: total, target: target, color: AppleGlassStyle.water)
+                }
+                Button("确认记录") { save(total) }
+                    .buttonStyle(FitPrimaryButtonStyle(fill: AppleGlassStyle.water))
+            }
+            .padding(.horizontal, 20).padding(.vertical, 14)
+            .frame(maxWidth: 520).frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .presentationDetents(textSize.isAccessibilitySize ? [.large] : [.height(438), .large])
+        .presentationBackground(AppleGlassStyle.background)
+        .presentationDragIndicator(.visible)
+    }
+
+    private func adjustButton(adding: Bool) -> some View {
+        Button { milliliters += adding ? 50 : -50 } label: {
+            Image(systemName: adding ? "plus" : "minus").font(.title2.bold())
+                .frame(width: 48, height: 48).background(AppleGlassStyle.inset, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!adding && milliliters <= 50)
+        .accessibilityLabel(adding ? "增加 50 毫升" : "减少 50 毫升")
+    }
+}
+
 // MARK: - 补剂摄入持久化模型
 struct SupplementIntakeData: Codable {
     let proteinPowderG: Double
@@ -559,4 +719,18 @@ struct SupplementIntakeData: Codable {
         SupplementView(bodyData: .constant(BodyDataModel()))
             .environmentObject(GlobalCreatineManager.shared)
     }
+}
+
+// 【UI 02｜更新】在 Xcode 单独检查饮水草稿与确认结果。预览只修改临时值，不读写账号数据。
+#Preview("饮水录入") {
+    @Previewable @State var liters = 1.5
+    @Previewable @State var presented = true
+    Button("已记录 \(liters.formatted()) 升 · 继续记录") { presented = true }
+        .sheet(isPresented: $presented) {
+            WaterEntrySheet(current: liters, target: 2.5) { value in
+                liters = value
+                presented = false
+            }
+        }
+        .preferredColorScheme(.dark)
 }

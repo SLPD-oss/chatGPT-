@@ -28,8 +28,10 @@ struct MineView: View {
     @AppStorage("firstOpenFlag") private var firstOpenFlag: Bool = true
     //【新增代码】引入登录状态标记，确保退出重置后下次启动强制重新登录
     @AppStorage("isUserLogined") private var isUserLogined: Bool = false
-    // 【本次更新｜深色模式】全局深浅色开关（与 FitQuantApp 同名 key 联动，默认浅色）
-    @AppStorage("darkModeEnabled") private var darkModeEnabled: Bool = false
+    // 【UI 02｜更新】与应用入口共用原外观偏好，首次默认深色。
+    @AppStorage("darkModeEnabled") private var darkModeEnabled: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var textSize
 
     @State private var showLogoutConfirmation: Bool = false
     // 【注销账号】二次确认弹窗 + 删除中状态 + 删除失败提示
@@ -39,20 +41,22 @@ struct MineView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    profileHeader
-                    weightTrackingSection
-                    quickStatsSection
-                    if bodyData.heightCm > 0 && bodyData.weightKg > 0 { bmiZoneBar }
-                    bodyDataEditor
-                    Text("设置").font(.title3.bold()).accessibilityAddTraits(.isHeader)
-                    appearanceSection
-                    complianceSection
-                    logoutButton
-                    deleteAccountButton
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        profileHeader(reader)
+                        weightTrackingSection
+                        quickStatsSection
+                        if bodyData.heightCm > 0 && bodyData.weightKg > 0 { bmiZoneBar }
+                        bodyDataEditor
+                        Text("设置").font(.title2.bold()).accessibilityAddTraits(.isHeader).id("settings")
+                        appearanceSection
+                        complianceSection
+                        logoutButton
+                        deleteAccountButton
+                    }
+                    .fitPage()
                 }
-                .fitPage()
             }
             .background(AppleGlassStyle.groupedBackground)
             .toolbar(.hidden, for: .navigationBar)
@@ -104,23 +108,23 @@ struct MineView: View {
     }
 
     // MARK: - Profile Header
-    private var profileHeader: some View {
+    // 【UI 02｜更新】齿轮直达本页设置。编辑身体数据移到相应的指标区，不触发额外的保存请求。
+    private func profileHeader(_ reader: ScrollViewProxy) -> some View {
         let name = LoginUserStorage.userNickname
-        return FitRow {
-            HStack(spacing: 12) {
-                Image(systemName: "person.fill").font(.title2)
-                    .foregroundStyle(AppleGlassStyle.accent)
-                    .frame(width: 52, height: 52)
-                    .background(AppleGlassStyle.accent.opacity(0.12), in: Circle())
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(name.isEmpty ? "我的" : name).font(.title.bold()).accessibilityAddTraits(.isHeader)
-                    Text(bodyData.age > 0 ? "\(bodyData.age) 岁 · \(bodyData.gender.displayName) · \(bodyData.activityLevel.rawValue)" : "完善身体数据")
-                        .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+        return VStack(alignment: .leading, spacing: 4) {
+            FitHeading(title: "我的", date: nil) {
+                FitMonogram().accessibilityHidden(true)
+                FitIconButton(title: "前往设置", icon: "gearshape") {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                        reader.scrollTo("settings", anchor: .top)
+                    }
                 }
             }
-        } trailing: {
-            FitIconButton(title: "编辑身体数据", icon: "pencil") { isEditingData = true }
+            if !name.isEmpty || bodyData.age > 0 {
+                Text([name, bodyData.age > 0 ? "\(bodyData.age) 岁 · \(bodyData.gender.displayName) · \(bodyData.activityLevel.rawValue)" : ""]
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+            }
         }
     }
 
@@ -152,18 +156,25 @@ struct MineView: View {
     private var quickStatsSection: some View {
         let hasBMI = bodyData.heightCm > 0 && bodyData.weightKg > 0
         let hasRatio = bodyData.waistCm > 0 && bodyData.hipCm > 0
-        return VStack(alignment: .leading, spacing: 14) {
-            Text("身体指标").font(.title3.bold()).accessibilityAddTraits(.isHeader)
-            // 【UI 01｜修正】缺数据不展示 0、偏瘦或正常等判断，格式与原身体模型一致。
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 136), spacing: 12)], spacing: 12) {
-                quickStatCard("BMI", value: hasBMI ? String(format: "%.1f", bodyData.bmi) : nil,
-                              detail: bodyData.bmiCategory, color: bmiColor)
-                quickStatCard("体脂率", value: bodyData.navyBodyFat > 0 ? String(format: "%.1f%%", bodyData.navyBodyFat) : nil,
-                              detail: "Navy 公式估算", color: AppleGlassStyle.iris)
-                quickStatCard("腰臀比", value: hasRatio ? String(format: "%.2f", bodyData.waistToHipRatio) : nil,
-                              detail: whrRisk, color: AppleGlassStyle.amber)
-                quickStatCard("基础代谢", value: hasBMI && bodyData.age > 0 ? String(format: "%.0f kcal", bodyData.bmr) : nil,
-                              detail: "Mifflin-St Jeor", color: AppleGlassStyle.accent)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: textSize.isAccessibilitySize ? 1 : 2)
+        return VStack(alignment: .leading, spacing: 10) {
+            FitRow {
+                Text("身体指标").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            } trailing: {
+                Button("编辑") { isEditingData = true }
+                    .font(.headline).frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("编辑身体数据")
+            }
+            // 【UI 02｜更新】四项指标分别配图标、数字和原有计算说明。缺少必要数据时不显示推断值。
+            LazyVGrid(columns: columns, spacing: 12) {
+                quickStatCard("BMI", icon: "figure.stand", value: hasBMI ? String(format: "%.1f", bodyData.bmi) : nil,
+                              detail: bodyData.bmiCategory, color: AppleGlassStyle.accent)
+                quickStatCard("体脂率", icon: "drop.fill", value: bodyData.navyBodyFat > 0 ? String(format: "%.1f%%", bodyData.navyBodyFat) : nil,
+                              detail: "Navy 公式估算", color: AppleGlassStyle.water)
+                quickStatCard("腰臀比", icon: "ruler.fill", value: hasRatio ? String(format: "%.2f", bodyData.waistToHipRatio) : nil,
+                              detail: whrRisk, color: AppleGlassStyle.move)
+                quickStatCard("基础代谢", icon: "flame.fill", value: hasBMI && bodyData.age > 0 ? String(format: "%.0f", bodyData.bmr) : nil,
+                              unit: "千卡", detail: "Mifflin-St Jeor", color: AppleGlassStyle.amber)
             }
 
             // 【本次更新】一键录入身体数据按钮：点击直接打开身体数据编辑表（BodyDataEditSheet）
@@ -192,16 +203,19 @@ struct MineView: View {
         }
     }
 
-    private func quickStatCard(_ label: String, value: String?, detail: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func quickStatCard(_ label: String, icon: String, value: String?, unit: String = "",
+                               detail: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Circle().fill(value == nil ? AppleGlassStyle.textTertiary : color).frame(width: 7, height: 7)
-                Text(label).font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+                Image(systemName: icon).foregroundStyle(color).accessibilityHidden(true)
+                Text(label).font(.headline)
             }
-            Text(value ?? "—").font(.system(.title2, design: .rounded).bold()).monospacedDigit()
-            Text(value == nil ? "待补充数据" : detail).font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            (Text(value ?? "—").font(.system(.title, design: .rounded).bold())
+             + Text(value == nil || unit.isEmpty ? "" : " \(unit)").font(.subheadline.bold()))
+                .monospacedDigit().foregroundStyle(value == nil ? AppleGlassStyle.textTertiary : color)
+            Text(value == nil ? "待补充数据" : detail).font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
         }
-        .fitCard()
+        .fitCard(padding: 14)
         .accessibilityElement(children: .combine)
     }
 
@@ -266,55 +280,54 @@ struct MineView: View {
         .fitCard()
     }
 
-    // 【UI 01｜更新】把最近体重、趋势和更新入口放在同一区域；按实际记录数标注范围。
+    // 【UI 02｜更新】薄荷色趋势图按最近 14 次实际称重绘制。点击图表进入原有的补录与编辑历程。
     private var weightTrackingSection: some View {
         let recent = Array(weightHistory.suffix(14))
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 10) {
             FitRow {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("最近体重").font(.subheadline.bold()).foregroundStyle(AppleGlassStyle.mint)
-                    if let last = recent.last {
-                        Text("\(last.weightKg, specifier: "%.1f") kg")
-                            .font(.system(.largeTitle, design: .rounded).bold()).monospacedDigit()
-                    } else {
-                        Text("暂无记录").font(.title2.bold())
-                    }
-                }
+                Text("最近体重").font(.title3.bold())
             } trailing: {
-                Button {
-                    weightInputText = bodyData.weightKg > 0 ? String(format: "%.1f", bodyData.weightKg) : ""
-                    showWeightUpdate = true
-                } label: {
-                    Label("更新体重", systemImage: "plus")
-                        .font(.subheadline.bold()).padding(.horizontal, 12).frame(minHeight: 44)
-                        .foregroundStyle(AppleGlassStyle.ink)
-                        .background(AppleGlassStyle.mint, in: Capsule())
+                if !recent.isEmpty {
+                    Label("近 \(recent.count) 次", systemImage: "chart.xyaxis.line")
+                        .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
                 }
-                .buttonStyle(.plain)
             }
-            if !recent.isEmpty {
+            if let last = recent.last {
+                (Text("\(last.weightKg, specifier: "%.1f")").font(.system(.largeTitle, design: .rounded).bold())
+                 + Text(" kg").font(.headline))
+                    .foregroundStyle(AppleGlassStyle.mint).monospacedDigit()
                 Button { showWeightTimeline = true } label: {
-                    VStack(spacing: 10) {
-                        if recent.count > 1 {
-                            WeightTrendChart(records: recent, onDark: true).frame(height: 120)
+                    VStack(spacing: 6) {
+                        if recent.count > 1, let first = recent.first {
+                            WeightTrendChart(records: recent).frame(height: 128)
+                            HStack {
+                                Text(first.date, format: .dateTime.month(.twoDigits).day())
+                                Spacer()
+                                Text(last.date, format: .dateTime.month(.twoDigits).day())
+                                Image(systemName: "chevron.right")
+                            }
+                            .font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
                         } else {
-                            Text("已记录起始体重，再记录一次即可查看趋势。")
-                                .font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                            Label("已记录起始体重，查看完整历程", systemImage: "chevron.right")
+                                .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
-                        FitRow {
-                            Text("最近 \(recent.count) 次").font(.footnote)
-                        } trailing: {
-                            Label("完整减脂历程", systemImage: "chart.xyaxis.line").font(.subheadline.bold())
-                        }
-                        .frame(minHeight: 44)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("查看完整减脂历程，最近 \(recent.count) 次体重记录")
+            } else {
+                Text("还没有体重记录").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
             }
+            Button {
+                weightInputText = bodyData.weightKg > 0 ? String(format: "%.1f", bodyData.weightKg) : ""
+                showWeightUpdate = true
+            } label: {
+                Label("更新体重", systemImage: "plus")
+            }
+            .buttonStyle(FitPrimaryButtonStyle())
         }
-        .fitHero()
+        .fitCard()
     }
 
     // 【UI 01｜修正】体重不合法时直接解释范围，不再关闭弹窗丢失输入。沿用原 20–300 kg 校验。
@@ -381,7 +394,6 @@ struct MineView: View {
     }
 
     // MARK: - 【本次更新｜深色模式】外观设置区块
-    // 深色模式开关：开=深色，关=浅色；默认浅色（FitQuantApp 全局联动）
     private var appearanceSection: some View {
         VStack(spacing: AppleGlassStyle.spacingSM) {
             HStack {
@@ -1197,14 +1209,21 @@ struct WeightTimelineSheet: View {
 // 输入：体重记录数组（按日期升序）；图表展示折线 + 数据点 + 首尾数值标签
 struct WeightTrendChart: View {
     let records: [WeightRecord]
-    // 【UI 01｜更新】同一条折线在深色概览和普通历程页分别使用对应的前景色。
-    var onDark = false
-    private var lineColor: Color { onDark ? AppleGlassStyle.mint : AppleGlassStyle.accent }
+    // 【UI 02｜更新】两处体重趋势使用同一套坐标。虚线提供读数参照，白心圆点标出最近一次。
+    private let lineColor = AppleGlassStyle.mint
 
     var body: some View {
         GeometryReader { geo in
             let points = normalizedPoints(in: geo.size)
             ZStack {
+                Path { path in
+                    for row in 0...3 {
+                        let y = 22 + CGFloat(row) * max(0, geo.size.height - 32) / 3
+                        path.move(to: CGPoint(x: 0, y: y))
+                        path.addLine(to: CGPoint(x: geo.size.width, y: y))
+                    }
+                }
+                .stroke(AppleGlassStyle.textSecondary.opacity(0.3), style: StrokeStyle(lineWidth: 0.8, dash: [5, 4]))
                 // 【UI 01｜更新】加淡色面积底纹，边界点留出读数宽度，避免左右数字被裁切。
                 Path { path in
                     guard let first = points.first, let last = points.last else { return }
@@ -1224,10 +1243,12 @@ struct WeightTrendChart: View {
                 .stroke(lineColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
 
                 // 数据点
-                ForEach(Array(points.enumerated()), id: \.offset) { _, point in
+                ForEach(Array(points.enumerated()), id: \.offset) { index, point in
+                    let isLast = index == points.count - 1
                     Circle()
-                        .fill(lineColor)
-                        .frame(width: 8, height: 8)
+                        .fill(isLast ? Color.white : lineColor)
+                        .frame(width: isLast ? 11 : 7, height: isLast ? 11 : 7)
+                        .overlay(Circle().stroke(lineColor, lineWidth: isLast ? 3 : 0))
                         .position(point)
                 }
 
@@ -1236,7 +1257,7 @@ struct WeightTrendChart: View {
                     if records.count > 1, let last = points.last, let lastRecord = records.last {
                         Text(String(format: "%.1f", firstRecord.weightKg))
                             .font(.caption2)
-                            .foregroundStyle(onDark ? Color.white : AppleGlassStyle.textSecondary)
+                            .foregroundStyle(AppleGlassStyle.textSecondary)
                             .position(x: first.x, y: max(first.y - 16, 8))
                         Text(String(format: "%.1f", lastRecord.weightKg))
                             .font(.caption2.weight(.semibold))

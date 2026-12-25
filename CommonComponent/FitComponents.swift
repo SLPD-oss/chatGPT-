@@ -4,8 +4,8 @@ import SwiftUI
 extension View {
     func fitPage() -> some View {
         self.frame(maxWidth: 660, alignment: .leading)
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
             .padding(.bottom, 28)
             .frame(maxWidth: .infinity)
             .foregroundStyle(AppleGlassStyle.textPrimary)
@@ -16,7 +16,6 @@ extension View {
         return self.padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(AppleGlassStyle.background, in: shape)
-            .overlay(shape.strokeBorder(AppleGlassStyle.textPrimary.opacity(0.055)).allowsHitTesting(false))
     }
 
     func fitField() -> some View {
@@ -29,35 +28,17 @@ extension View {
         self.padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .foregroundStyle(.white)
-            .background(FitTide())
+            // 【UI 02｜更新】登录和引导保留深底品牌区，强调色与圆环一致。
+            .background(LinearGradient(colors: [AppleGlassStyle.ink, Color(white: 0.16)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+            .environment(\.colorScheme, .dark)
             .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 }
 
-// 【UI 01｜更新】深色底纹仅用于首要指标。曲线按容器大小绘制，不代表趋势数据。
-private struct FitTide: View {
-    var body: some View {
-        LinearGradient(colors: [AppleGlassStyle.ink, Color(red: 0.04, green: 0.34, blue: 0.33)],
-                       startPoint: .leading, endPoint: .bottomTrailing)
-            .overlay {
-                Canvas { context, size in
-                    let w = size.width, h = size.height
-                    for i in 0..<23 {
-                        let t = CGFloat(i) / 22
-                        var line = Path()
-                        line.move(to: CGPoint(x: w * 0.18, y: h * (1.45 - t * 0.42)))
-                        line.addCurve(to: CGPoint(x: w * 1.1, y: h * (0.91 - 1.25 * t)),
-                                      control1: CGPoint(x: w * 0.74, y: h * (1.2 - t * 0.15)),
-                                      control2: CGPoint(x: w * 0.5, y: h * (0.12 - t * 0.6)))
-                        context.stroke(line, with: .color(AppleGlassStyle.mint.opacity(0.14)), lineWidth: 0.8)
-                    }
-                }
-            }
-            .accessibilityHidden(true)
-    }
-}
-
+// 【UI 02｜更新】整行主操作改用胶囊按钮，饮水确认可指定与内环相同的颜色。
 struct FitPrimaryButtonStyle: ButtonStyle {
+    var fill: Color = AppleGlassStyle.action
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -68,8 +49,7 @@ struct FitPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(enabled ? AppleGlassStyle.onAction : AppleGlassStyle.textSecondary)
             .padding(.horizontal, 12).padding(.vertical, 12)
             .frame(maxWidth: .infinity, minHeight: 52)
-            .background(enabled ? AppleGlassStyle.action : AppleGlassStyle.textPrimary.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: 16))
+            .background(enabled ? fill : AppleGlassStyle.textPrimary.opacity(0.08), in: Capsule())
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.82 : 1)
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
@@ -98,16 +78,20 @@ struct FitRow<Leading: View, Trailing: View>: View {
     }
 }
 
+// 【UI 02｜更新】日期只放在按日汇总的页面。训练页的七日条直接显示日期。
 struct FitHeading<Actions: View>: View {
     let title: String
+    var date: Date? = Date()
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
         FitRow {
             VStack(alignment: .leading, spacing: 5) {
-                Text(Date.now, format: .dateTime.month().day().weekday(.wide).locale(Locale(identifier: "zh_CN")))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppleGlassStyle.textSecondary)
+                if let date {
+                    Text(date, format: .dateTime.month().day().weekday(.wide).locale(Locale(identifier: "zh_CN")))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppleGlassStyle.textSecondary)
+                }
                 Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
             }
         } trailing: {
@@ -119,14 +103,16 @@ struct FitHeading<Actions: View>: View {
 struct FitIconButton: View {
     let title: String
     let icon: String
+    var filled = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon).font(.headline)
-                .foregroundStyle(AppleGlassStyle.accent)
-                .frame(width: 46, height: 46)
-                .background(AppleGlassStyle.background, in: Circle())
+            Image(systemName: icon).font(.title3.bold())
+                .foregroundStyle(filled ? AppleGlassStyle.onAction : AppleGlassStyle.accent)
+                .frame(width: 44, height: 44)
+                .background(filled ? AppleGlassStyle.action : Color.clear, in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -154,37 +140,28 @@ struct FitMeter: View {
     }
 }
 
-struct FitRing: View {
+// 【UI 02｜更新】摘要和个人页共用字标，补剂、药品及动作使用统一尺寸的分类图标。
+struct FitMonogram: View {
+    var body: some View {
+        Text("FQ").font(.system(.headline, design: .rounded).weight(.heavy))
+            .foregroundStyle(AppleGlassStyle.accent)
+            .lineLimit(1).minimumScaleFactor(0.5)
+            .frame(width: 48, height: 48)
+            .background(AppleGlassStyle.background, in: Circle())
+    }
+}
+
+struct FitBadge: View {
     let icon: String
-    let value: Double
-    let target: Double
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .headline) private var diameter: CGFloat = 98
+    let color: Color
 
     var body: some View {
-        let ratio = target > 0 ? max(value / target, 0) : 0
-        ZStack {
-            Circle().fill(AppleGlassStyle.ink.opacity(0.65))
-            Circle().stroke(.white.opacity(0.17), lineWidth: 9)
-            if ratio > 0 {
-                Circle().trim(from: 0, to: CGFloat(min(ratio, 1)))
-                    .stroke(AngularGradient(colors: [.teal, AppleGlassStyle.mint, .white], center: .center),
-                            style: StrokeStyle(lineWidth: 9, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            }
-            VStack(spacing: 3) {
-                Image(systemName: icon).foregroundStyle(AppleGlassStyle.mint)
-                Text(target > 0 ? String(format: "%.0f%%", ratio * 100) : "—")
-                    .font(.system(.headline, design: .rounded).bold())
-                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
-            }
-            .padding(10)
-        }
-        .frame(width: min(diameter, 156), height: min(diameter, 156))
-        .padding(5)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: ratio)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(target > 0 ? String(format: "占目标 %.0f%%", ratio * 100) : "暂无目标")
+        Image(systemName: icon)
+            .font(.system(size: 19, weight: .semibold))
+            .foregroundStyle(AppleGlassStyle.onAction)
+            .frame(width: 40, height: 40)
+            .background(color, in: Circle())
+            .accessibilityHidden(true)
     }
 }
 
@@ -306,7 +283,7 @@ struct FitAgreementPage<Content: View>: View {
                 .disabled(!checked)
         }
         .frame(maxWidth: 660)
-        .padding(.horizontal, 18).padding(.vertical, 12)
+        .padding(.horizontal, 16).padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .background(AppleGlassStyle.background)
     }

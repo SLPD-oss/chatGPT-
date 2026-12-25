@@ -6,14 +6,21 @@ import SwiftUI
 struct MainTabContentView: View {
     @State private var bodyData = BodyDataModel()
     @State private var selectedTab: Int = 0
+    // 【UI 02｜更新】摘要与训练共用同一份界面状态，训练页合并、添加或删除记录后刷新圆环。
+    // 首屏只读原有本地仓库，不为摘要新发训练请求。
+    @State private var trainingLog = TrainingRecordRepository.loadAll()
+    @State private var day = Calendar.current.startOfDay(for: Date())
+    @Environment(\.scenePhase) private var scenePhase
     // 【网络层对接】是否已从后端加载身体数据
     @State private var didLoadBodyFromAPI = false
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            SupplementView(bodyData: $bodyData)
+            // 【UI 02｜更新】点摘要右上角字标跳转到「我的」，沿用原生标签栏和现有选中状态。
+            SupplementView(bodyData: $bodyData, day: day, activity: todayActivity,
+                           openProfile: { selectedTab = 4 })
                 .tabItem {
-                    Image(systemName: "pills.fill")
+                    Image(systemName: "capsule.fill")
                     Text("补剂")
                 }
                 .tag(0)
@@ -25,14 +32,14 @@ struct MainTabContentView: View {
                 }
                 .tag(1)
 
-            TrainView()
+            TrainView(trainingLog: $trainingLog, day: day)
                 .tabItem {
-                    Image(systemName: "figure.strengthtraining.traditional")
+                    Image(systemName: "dumbbell.fill")
                     Text("训练")
                 }
                 .tag(2)
 
-            DietView(bodyData: $bodyData)
+            DietView(bodyData: $bodyData, day: day)
                 .tabItem {
                     Image(systemName: "fork.knife")
                     Text("饮食")
@@ -47,6 +54,13 @@ struct MainTabContentView: View {
                 .tag(4)
         }
         .tint(AppleGlassStyle.accent)
+        // 【UI 02｜修正】跨日或回到前台时更新统计日期，不改写历史记录及饮水总量。
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            day = Calendar.current.startOfDay(for: Date())
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { day = Calendar.current.startOfDay(for: Date()) }
+        }
         // 【网络层对接】页面出现时从后端加载最新身体数据
         .task {
             guard !didLoadBodyFromAPI, let uid = LoginUserStorage.userId, !uid.isEmpty else { return }
@@ -82,6 +96,10 @@ struct MainTabContentView: View {
         .onChange(of: selectedTab) { _, newValue in
             GlobalViewManager.shared.selectedTab = newValue
         }
+    }
+    private var todayActivity: FitActivity {
+        let calendar = Calendar.current
+        return FitActivity(records: trainingLog.filter { calendar.isDate($0.createdAt, inSameDayAs: day) })
     }
 }
 
