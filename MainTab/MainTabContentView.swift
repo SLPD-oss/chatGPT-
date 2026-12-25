@@ -1,7 +1,7 @@
 import SwiftUI
 
 // MARK: - MainTabContentView
-// Root TabView with 5 tabs and standard Material dock design.
+// 【UI 01｜更新】保留原生五栏与标签顺序，选中项和内容操作使用同一主题色。
 
 struct MainTabContentView: View {
     @State private var bodyData = BodyDataModel()
@@ -85,7 +85,7 @@ struct MainTabContentView: View {
     }
 }
 
-// MARK: - FilterChip
+// 【UI 01｜修正】收窄筛选项留白，保留 44 点热区和 VoiceOver 选中状态。
 struct FilterChip: View {
     let label: String
     let isSelected: Bool
@@ -94,17 +94,15 @@ struct FilterChip: View {
     var body: some View {
         Button(action: action) {
             Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(isSelected ? .white : AppleGlassStyle.textSecondary)
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-                .padding(.vertical, AppleGlassStyle.spacingSM)
-                .background(
-                    isSelected
-                        ? AppleGlassStyle.accent
-                        : Color(.systemFill).opacity(0.3),
-                    in: Capsule()
-                )
+                .font(.subheadline.weight(isSelected ? .bold : .medium))
+                .foregroundStyle(isSelected ? AppleGlassStyle.onAction : AppleGlassStyle.textSecondary)
+                .padding(.horizontal, 13).padding(.vertical, 8)
+                .background(isSelected ? AppleGlassStyle.action : AppleGlassStyle.background, in: Capsule())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

@@ -12,7 +12,7 @@ enum ValueInputField: String, Identifiable {
 
 // MARK: - TrainView
 // Training log with strength/cardio segmented picker.
-// //【合规红线】Exercise data is locally stored only.
+// 【UI 01｜修正】按实际同步方式提示用户，保持原有数据链路。
 // //【合规红线】No real-time health monitoring or ECG-style features.
 // //【合规红线】Strength/cardio recommendations are user-driven, not AI-generated.
 
@@ -37,6 +37,9 @@ struct TrainView: View {
     // 【本次新增｜训练记录删除】长按删除的状态：目标记录 + 二次确认弹窗控制
     @State private var pendingDeleteTraining: TrainingRecordModel? = nil
 
+    // 【UI 01｜更新】保存动作后给予触觉反馈，不对后台加载的记录触发。
+    @State private var trainingFeedback = 0
+
     // Quick note
     @State private var trainingNote: String = ""
 
@@ -57,11 +60,6 @@ struct TrainView: View {
     // 新增：TFCC腕损伤风险弹窗触发状态
     @State private var showTFCCRiskAlert: Bool = false
 
-    // 删除：废弃旧方案一级肌群点击弹窗整套视图、状态变量、sheet修饰符、点击手势交互
-    // 新增：长按滑动液态玻璃泡泡交互状态 — 控制悬浮泡泡显隐/记录当前长按肌群/滑动选中的细分索引/已确认细分
-    @State private var showMuscleGlassBubble: Bool = false
-    @State private var activeBubbleMuscle: MuscleGroup = .chest
-    @State private var bubbleDragIndex: Int = 0
     @State private var confirmedSubMuscles: [String] = []
     // 新增：月度训练日历视图控制状态
     @State private var showTrainingCalendar: Bool = false
@@ -116,49 +114,30 @@ struct TrainView: View {
     typealias AerobicSubType = WorkoutClassificationService.AerobicSubType
 
     var body: some View {
-        ZStack {
-            NavigationStack {
-                ScrollView {
-                    VStack(spacing: AppleGlassStyle.spacingMD) {
-                        trainingTypePicker
-                        trainingInputCard
-                        quickLogButton
-                        trainingLogSection
-                        bottomDisclaimer
+        // 【UI 01｜更新】近七天训练记录和睡眠、月历入口前置。保留有氧授权与原有风险提示。
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    FitHeading(title: "训练") {
+                        FitIconButton(title: "睡眠恢复", icon: "moon.zzz") { showSleepRecovery = true }
+                        FitIconButton(title: "训练日历", icon: "calendar") { showTrainingCalendar = true }
                     }
-                    .padding(AppleGlassStyle.spacingMD)
-                }
-                .background(AppleGlassStyle.groupedBackground)
-                .navigationTitle("训练")
-                // 新增：日历视图唤起入口，点击弹出完整训练日历sheet视图
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        HStack(spacing: AppleGlassStyle.spacingSM) {
-                            // 【睡眠联动模块】睡眠恢复监测入口：点击弹出睡眠恢复视图
-                            Button {
-                                showSleepRecovery = true
-                            } label: {
-                                Image(systemName: "moon.zzz.fill")
-                                    .font(.body)
-                                    .foregroundColor(AppleGlassStyle.accent)
-                            }
-                            // 新增：日历视图唤起入口
-                            Button {
-                                showTrainingCalendar = true
-                            } label: {
-                                Image(systemName: "calendar")
-                                    .font(.body)
-                                    .foregroundColor(AppleGlassStyle.accent)
-                            }
-                        }
+                    Button { showTrainingCalendar = true } label: {
+                        TrainingWeekView(records: trainingLog)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("打开月度训练日历")
+                    trainingTypePicker
+                    trainingInputCard
+                    quickLogButton
+                    trainingLogSection
+                    bottomDisclaimer
                 }
+                .fitPage()
             }
-
-            // 新增：液态玻璃悬浮泡泡面板，覆盖在长按肌群按钮右侧
-            if showMuscleGlassBubble {
-                muscleGlassBubbleOverlay
-            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(AppleGlassStyle.groupedBackground)
+            .toolbar(.hidden, for: .navigationBar)
         }
         // 【解耦改动】药物风险校验从 GlobalViewManager 迁移至 DrugRiskService
         .onAppear {
@@ -232,8 +211,6 @@ struct TrainView: View {
             }
         }
         .pickerStyle(.segmented)
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.standard, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
         // 【本次更新】训练类型切换时启停模拟心率监测：选中有氧即请求开启（未授权先弹授权页），切回力量即停止
         .onChange(of: trainingType) { _, newType in
             if newType == .cardio {
@@ -246,12 +223,10 @@ struct TrainView: View {
 
     // MARK: - Training Input Card
     private var trainingInputCard: some View {
-        VStack(spacing: AppleGlassStyle.spacingMD) {
+        VStack(spacing: 16) {
             // Exercise name
             VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                Text("动作名称")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(AppleGlassStyle.textSecondary)
+                Text("记录动作").font(.headline)
 
                 // 新增有氧子分类切换控件，区分匀速有氧、HIIT间歇训练
                 if trainingType == .cardio {
@@ -293,11 +268,13 @@ struct TrainView: View {
                     text: $strengthExerciseName
                 )
                 .textFieldStyle(.plain)
-                .padding(AppleGlassStyle.spacingSM)
-                .background(
-                    Color(.systemFill).opacity(0.2),
-                    in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall)
-                )
+                .padding(.leading, 28)
+                .overlay(alignment: .leading) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(AppleGlassStyle.textSecondary)
+                        .allowsHitTesting(false)
+                }
+                .fitField()
+                .accessibilityLabel("动作名称")
                 // 监听输入动作名称，自动匹配关键词库识别有氧分类，识别错误用户可手动切换分类
                 .onChange(of: strengthExerciseName) { _, newValue in
                     classifyResult = nil
@@ -390,22 +367,11 @@ struct TrainView: View {
                 cardioFields
             }
 
-            // Notes field
-            VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                Text("备注")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(AppleGlassStyle.textSecondary)
-                TextField("训练感受、要点记录...", text: $trainingNote)
-                    .textFieldStyle(.plain)
-                    .padding(AppleGlassStyle.spacingSM)
-                    .background(
-                        Color(.systemFill).opacity(0.2),
-                        in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall)
-                    )
-            }
+            TextField("备注（选填）", text: $trainingNote, axis: .vertical)
+                .lineLimit(1...4)
+                .fitField()
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+        .fitCard()
     }
 
     // MARK: - 【动作搜索】目录浮层与联动预选
@@ -495,92 +461,74 @@ struct TrainView: View {
         }
     }
 
-    // MARK: - Muscle Group Chips（长按滑动液态玻璃泡泡选取二级细分）
+    // 【UI 01｜修正】用原生长按菜单替换固定坐标拖拽，取消时不再误选第一项。
+    // 轻点可多选一级肌群，细分支持逐项勾选和取消，保留手动调整优先级。
     private var muscleGroupChips: some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            Text("目标肌群（可多选）")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(AppleGlassStyle.textSecondary)
-
-            LazyVGrid(
-                columns: [
-                    GridItem(.adaptive(minimum: 60), spacing: AppleGlassStyle.spacingSM)
-                ],
-                spacing: AppleGlassStyle.spacingSM
-            ) {
+        VStack(alignment: .leading, spacing: 10) {
+            FitRow {
+                Text("目标肌群").font(.subheadline.bold())
+            } trailing: {
+                Text("多选 · 长按选细分").font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 60), spacing: 8)], spacing: 8) {
                 ForEach(MuscleGroup.allCases) { group in
                     muscleChip(group)
-                        // 新增：长按识别手势，长按唤起液态玻璃悬浮泡泡细分面板；原有一级肌群单击选中逻辑完整保留
-                        .simultaneousGesture(
-                            LongPressGesture(minimumDuration: 0.5)
-                                .onEnded { _ in
-                                    // 【解耦改动】muscleSubGroupMap → workoutClassService.muscleSubGroupMap
-                                    let subs = workoutClassService.muscleSubGroupMap[group] ?? []
-                                    activeBubbleMuscle = group
-                                    bubbleDragIndex = 0
-                                    if !subs.isEmpty || group == .fullBody {
-                                        showMuscleGlassBubble = true
-                                    }
-                                }
-                        )
                 }
             }
-
-            // 新增：展示已确认的二级细分肌群清单，松开手指后自动同步
             if !confirmedSubMuscles.isEmpty {
-                HStack(spacing: AppleGlassStyle.spacingSM) {
-                    Text("已选细分：\(confirmedSubMuscles.joined(separator: " · "))")
-                        .font(.caption2)
-                        .foregroundColor(AppleGlassStyle.accent)
-
-                    // 新增：一键清空全部已选中一级肌群、二级细分肌群，重置肌群选择状态
-                    Button {
-                        // 【动作搜索】手动清空视为用户主动调整
-                        userManuallyAdjusted = true
-                        selectedMuscleGroups = []
-                        confirmedSubMuscles = []
-                    } label: {
-                        Text("一键清除")
-                            .font(.caption2.weight(.medium))
-                            .foregroundColor(.red)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-                    }
+                Text(confirmedSubMuscles.joined(separator: " · "))
+                    .font(.subheadline).foregroundStyle(AppleGlassStyle.accent)
+                Button("清空肌群选择") {
+                    userManuallyAdjusted = true
+                    selectedMuscleGroups.removeAll()
+                    confirmedSubMuscles.removeAll()
                 }
-                .padding(.top, 4)
+                .font(.subheadline).frame(minHeight: 44)
             }
         }
     }
 
     private func muscleChip(_ group: MuscleGroup) -> some View {
-        let isSelected = selectedMuscleGroups.contains(group)
+        let selected = selectedMuscleGroups.contains(group)
+        let options = workoutClassService.muscleSubGroupMap[group] ?? []
         return Button {
-            // 【动作搜索】手动点选肌群视为用户主动调整，此后自动命中不再覆盖其选择
             userManuallyAdjusted = true
-            if isSelected {
+            if selected {
                 selectedMuscleGroups.remove(group)
+                confirmedSubMuscles.removeAll { options.contains($0) }
             } else {
                 selectedMuscleGroups.insert(group)
             }
         } label: {
-            Text(group.rawValue)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(isSelected ? .white : group.color)
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-                .padding(.vertical, AppleGlassStyle.spacingSM)
-                .background(
-                    isSelected ? group.color : group.color.opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall)
-                )
+            Text(group.rawValue).font(.subheadline.weight(selected ? .bold : .medium))
+                .foregroundStyle(selected ? AppleGlassStyle.onAction : AppleGlassStyle.textPrimary)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(selected ? AppleGlassStyle.action : AppleGlassStyle.inset,
+                            in: RoundedRectangle(cornerRadius: 13))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .contextMenu {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    userManuallyAdjusted = true
+                    if confirmedSubMuscles.contains(option) {
+                        confirmedSubMuscles.removeAll { $0 == option }
+                    } else {
+                        selectedMuscleGroups.insert(group)
+                        confirmedSubMuscles.append(option)
+                    }
+                } label: {
+                    Label(option, systemImage: confirmedSubMuscles.contains(option) ? "checkmark" : "plus")
+                }
+            }
+        }
     }
 
     // MARK: - Strength Fields (sets/reps/weight steppers)
     // 【本次更新】沿用 stepperRowTappable 组件；target 传 nil 表示数值不可点击（保持原交互）
     private var strengthFields: some View {
-        VStack(spacing: AppleGlassStyle.spacingSM) {
+        VStack(spacing: 8) {
             stepperRowTappable(icon: "repeat", label: "组数", value: $strengthSets, range: 0...20, color: .orange, target: nil)
             Divider()
             stepperRowTappable(icon: "arrow.triangle.merge", label: "次数", value: $strengthReps, range: 0...50, color: .green, target: nil)
@@ -594,8 +542,7 @@ struct TrainView: View {
                 target: nil
             )
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(Color(.systemFill).opacity(0.08), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
+
     }
 
     // MARK: - Cardio Fields（根据有氧分类动态切换展示对应录入字段）
@@ -671,8 +618,7 @@ struct TrainView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(Color(.systemFill).opacity(0.08), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
+
     }
 
     // MARK: - 【本次更新】苹果手表实时心率模拟仪表盘（匀速有氧板块）
@@ -687,7 +633,7 @@ struct TrainView: View {
             // 未授权占位：请求 Apple Watch 心率数据入口（拒绝则无法开启监测）
             VStack(spacing: AppleGlassStyle.spacingSM) {
                 HStack {
-                    Label("实时心率监测", systemImage: "heart.fill")
+                    Label("心率演示", systemImage: "heart.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.pink)
                     Spacer()
@@ -703,10 +649,10 @@ struct TrainView: View {
                         .font(.system(size: 34))
                         .foregroundStyle(AppleGlassStyle.accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("需要访问 Apple Watch 心率数据")
+                        Text("体验模拟心率")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppleGlassStyle.textPrimary)
-                        Text("同意后即可启用实时心率监测与减脂风险提示。")
+                        Text("使用模拟数据，不读取 Apple Watch。")
                             .font(.caption2)
                             .foregroundStyle(AppleGlassStyle.textTertiary)
                     }
@@ -715,9 +661,9 @@ struct TrainView: View {
                 Button {
                     requestHrMonitoring()
                 } label: {
-                    Text("请求心率数据权限")
+                    Text("开启心率演示")
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(AppleGlassStyle.onAction)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AppleGlassStyle.spacingSM)
                         .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
@@ -735,7 +681,7 @@ struct TrainView: View {
         VStack(spacing: AppleGlassStyle.spacingSM) {
             // 1. 标题行：仪表盘名 + 模拟状态徽标（模块最顶部）
             HStack {
-                Label("实时心率监测", systemImage: "heart.fill")
+                Label("心率演示", systemImage: "heart.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.pink)
                 Spacer()
@@ -1055,113 +1001,62 @@ struct TrainView: View {
 
     // 新增：Double值绑定适配器已由 stepperRowDouble 组件取代（直接绑定 Double 变量），原 Int 适配器删除
 
-    // MARK: - Stepper Row Helper（整数版，数值可点击直接填写）
-    // 【本次更新】在原有 ± 按钮基础上，数值文字区支持点击弹出输入框直接填写；
-    // target 传 nil 表示数值不可点击（如力量/HIIT 字段保持原交互）
+    // 【UI 01｜更新】训练与饮食共用大热区控件；保留步长、边界及有氧数值点按输入。
     private func stepperRowTappable(
         icon: String, label: String, value: Binding<Int>,
         range: ClosedRange<Int>, color: Color, target: ValueInputField?
     ) -> some View {
-        HStack {
-            Image(systemName: icon)
-                .foregroundStyle(color)
-                .frame(width: 24)
-            Text(label)
-                .font(.subheadline)
-                .foregroundStyle(AppleGlassStyle.textSecondary)
-            Spacer()
-            Button {
-                if value.wrappedValue > range.lowerBound { value.wrappedValue -= 1 }
-            } label: {
-                Image(systemName: "minus.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(color.opacity(0.7))
-            }
-            .buttonStyle(.plain)
-            // 数值文字可点击：仅当 target 非空时弹出输入框直接填写，否则纯文本展示
-            if let target = target {
-                Button {
-                    valueInputTarget = target
-                    valueInputText = "\(value.wrappedValue)"
-                } label: {
-                    Text("\(value.wrappedValue)")
-                        .font(.headline)
-                        .foregroundStyle(AppleGlassStyle.textPrimary)
-                        .frame(minWidth: 40)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 4)
-                        .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-            } else {
-                Text("\(value.wrappedValue)")
-                    .font(.headline)
-                    .foregroundStyle(AppleGlassStyle.textPrimary)
-                    .frame(minWidth: 40)
-                    .multilineTextAlignment(.center)
-            }
-            Button {
-                if value.wrappedValue < range.upperBound { value.wrappedValue += 1 }
-            } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(color.opacity(0.7))
-            }
-            .buttonStyle(.plain)
-        }
+        trainingCounter(label, icon: icon, color: color, text: String(value.wrappedValue), target: target,
+                        canDecrease: value.wrappedValue > range.lowerBound,
+                        canIncrease: value.wrappedValue < range.upperBound,
+                        decrease: { value.wrappedValue = max(range.lowerBound, value.wrappedValue - 1) },
+                        increase: { value.wrappedValue = min(range.upperBound, value.wrappedValue + 1) })
     }
 
-    // MARK: - Stepper Row Helper（Double 版，支持小数步进 + 点击直接填写）
-    // 【本次更新】时速专用：0.1 步进、1 位小数显示；坡度/其他 Double 字段 step 传 1.0 即为整数步进
     private func stepperRowDouble(
         icon: String, label: String, value: Binding<Double>,
         range: ClosedRange<Double>, step: Double, color: Color, target: ValueInputField
     ) -> some View {
-        HStack {
-            Image(systemName: icon)
-                .foregroundStyle(color)
-                .frame(width: 24)
-            Text(label)
-                .font(.subheadline)
-                .foregroundStyle(AppleGlassStyle.textSecondary)
-            Spacer()
-            Button {
-                value.wrappedValue = max(range.lowerBound, value.wrappedValue - step)
-            } label: {
-                Image(systemName: "minus.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(color.opacity(0.7))
+        trainingCounter(label, icon: icon, color: color, text: String(format: "%.1f", value.wrappedValue), target: target,
+                        canDecrease: value.wrappedValue > range.lowerBound,
+                        canIncrease: value.wrappedValue < range.upperBound,
+                        decrease: { value.wrappedValue = max(range.lowerBound, value.wrappedValue - step) },
+                        increase: { value.wrappedValue = min(range.upperBound, value.wrappedValue + step) })
+    }
+
+    private func trainingCounter(_ label: String, icon: String, color: Color, text: String, target: ValueInputField?,
+                                 canDecrease: Bool, canIncrease: Bool,
+                                 decrease: @escaping () -> Void, increase: @escaping () -> Void) -> some View {
+        FitRow {
+            HStack(spacing: 6) {
+                Image(systemName: icon).foregroundStyle(color).frame(width: 22)
+                Text(label).font(.subheadline)
             }
-            .buttonStyle(.plain)
-            // 数值文字可点击：弹出输入框直接填写（时速显示 1 位小数）
-            Button {
-                valueInputTarget = target
-                valueInputText = String(format: "%.1f", value.wrappedValue)
-            } label: {
-                Text(String(format: "%.1f", value.wrappedValue))
-                    .font(.headline)
-                    .foregroundStyle(AppleGlassStyle.textPrimary)
-                    .frame(minWidth: 48)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 4)
-                    .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        } trailing: {
+            HStack(spacing: 4) {
+                FitStepButton(label: "减少\(label)", plus: false, action: decrease).disabled(!canDecrease)
+                if let target {
+                    Button {
+                        valueInputText = text
+                        valueInputTarget = target
+                    } label: {
+                        Text(text).underline().frame(minWidth: 52, minHeight: 44)
+                    }
+                    .accessibilityLabel("修改\(label)，当前\(text)")
+                } else {
+                    Text(text).frame(minWidth: 52)
+                }
+                FitStepButton(label: "增加\(label)", plus: true, action: increase).disabled(!canIncrease)
             }
-            .buttonStyle(.plain)
-            Button {
-                value.wrappedValue = min(range.upperBound, value.wrappedValue + step)
-            } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(color.opacity(0.7))
-            }
-            .buttonStyle(.plain)
+            .font(.headline.monospacedDigit())
         }
     }
 
     // MARK: - 【本次更新】Apple Watch 心率数据授权请求页
     // 同意 → 持久化授权并启动模拟心率监测；拒绝 → 关闭且无法开启监测（不启动、不显示仪表盘）
     private var hrAuthorizationSheet: some View {
-        VStack(spacing: 0) {
+        // 【UI 01｜修正】风险与权限说明允许滚动，避免确认按钮在小屏被截断。
+        ScrollView {
             // 顶部免责声明条（复用项目统一规范）
             HStack(spacing: AppleGlassStyle.spacingXS) {
                 Image(systemName: "info.circle").font(.caption2)
@@ -1179,13 +1074,13 @@ struct TrainView: View {
                     .font(.system(size: 48))
                     .foregroundStyle(AppleGlassStyle.accent)
                     .padding(.top, AppleGlassStyle.spacingMD)
-                Text("请求访问 Apple Watch 心率数据")
+                Text("开启模拟心率演示？")
                     .font(.headline)
                     .foregroundColor(AppleGlassStyle.textPrimary)
 
                 // 用途说明（含会话级授权与合规约束，保守表述）
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("开启实时心率采集，用于有氧训练心率区间分析；本次 App 运行期间有效，App 完全退出后需要重新授权，不会在设备本地永久保存授权记录。拒绝后仅心率监测不可用，其余训练功能正常使用。")
+                    Text("本次演示使用模拟数据，不会读取 Apple Watch。选择仅在本次使用期间有效，完全退出应用后清除。拒绝不影响记录训练。")
                         .font(.caption)
                         .foregroundColor(AppleGlassStyle.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1239,24 +1134,15 @@ struct TrainView: View {
         .padding(.vertical, AppleGlassStyle.spacingMD)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppleGlassStyle.groupedBackground)
-        .presentationDetents([.height(480)])
+        .presentationDetents([.large])
     }
 
     // MARK: - 数值直接填写输入弹窗（时速/坡度/时长共用）
     // 【本次更新】点击数值文字后弹出：TextField 键盘输入 → 确认写入目标字段（含范围校验）
     private var valueInputSheet: some View {
-        VStack(spacing: 0) {
-            // 顶部免责声明条（复用项目统一规范）
-            HStack(spacing: AppleGlassStyle.spacingXS) {
-                Image(systemName: "info.circle").font(.caption2)
-                Text(ComplianceText.alertDisclaimerPrefix).font(.caption2)
-                Spacer()
-            }
-            .foregroundColor(AppleGlassStyle.textTertiary)
-            .padding(.horizontal, AppleGlassStyle.spacingSM)
-            .padding(.vertical, AppleGlassStyle.spacingXS)
-            .background(AppleGlassStyle.ultraThin)
-
+        // 【UI 01｜修正】键盘弹出时允许滚动数值表单。
+        ScrollView {
+            ComplianceText(text: ComplianceText.alertDisclaimerPrefix)
             VStack(spacing: AppleGlassStyle.spacingSM) {
                 Text(valueInputSheetTitle)
                     .font(.headline)
@@ -1314,7 +1200,7 @@ struct TrainView: View {
         .padding(.vertical, AppleGlassStyle.spacingMD)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppleGlassStyle.groupedBackground)
-        .presentationDetents([.height(260)])
+        .presentationDetents([.medium, .large])
     }
 
     /// 输入弹窗标题（按当前目标字段区分）
@@ -1402,16 +1288,13 @@ struct TrainView: View {
                 await syncToBackend()
             }
             resetInputFields()
+            trainingFeedback += 1
         } label: {
             Label("记录本次训练", systemImage: "checkmark")
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, AppleGlassStyle.spacingMD)
-                .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
         }
-        .disabled(strengthExerciseName.isEmpty)
-        .opacity(strengthExerciseName.isEmpty ? 0.5 : 1.0)
+        .buttonStyle(FitPrimaryButtonStyle())
+        .sensoryFeedback(.success, trigger: trainingFeedback)
+        .disabled(strengthExerciseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     // MARK: - Training Log Section
@@ -1419,27 +1302,17 @@ struct TrainView: View {
     // 底层 trainingLog 仍保存全部历史（日历/云端同步不受影响），
     // 此板块通过 todayTrainingLog 过滤，只显示当日记录，实现"只记录当天训练"的产品要求。
     private var trainingLogSection: some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            if !todayTrainingLog.isEmpty {
-                Text("今日训练记录（\(todayTrainingLog.count)）")
+        let records = todayTrainingLog
+        return VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
+            if !records.isEmpty {
+                Text("今日训练记录（\(records.count)）")
                     .font(.headline)
                     .foregroundStyle(AppleGlassStyle.textPrimary)
             } else {
-                // 当日无记录时的空状态提示：引导用户录入今日训练
-                VStack(spacing: AppleGlassStyle.spacingXS) {
-                    Image(systemName: "calendar.badge.plus")
-                        .font(.title3)
-                        .foregroundStyle(AppleGlassStyle.textTertiary)
-                    Text("今日暂无训练记录")
-                        .font(.subheadline)
-                        .foregroundStyle(AppleGlassStyle.textTertiary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, AppleGlassStyle.spacingMD)
-                .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+                FitEmptyState(icon: "dumbbell", title: "今天还没有训练记录", detail: "记录动作后，这里会显示今天的训练。")
             }
             // 仅遍历展示今天的训练记录（当日新记录插入 trainingLog 后会自动出现在此列表）
-            ForEach(todayTrainingLog) { record in
+            ForEach(records) { record in
                 TrainingLogRow(record: record)
                     // 【本次新增｜训练记录删除】长按弹出操作菜单：删除此记录
                     .contextMenu {
@@ -1479,10 +1352,7 @@ struct TrainView: View {
 
     // MARK: - Bottom Disclaimer
     private var bottomDisclaimer: some View {
-        VStack(spacing: AppleGlassStyle.spacingXS) {
-            ComplianceText(text: "【合规红线】训练数据仅作个人记录用途。本应用不提供个性化训练计划或健康指导。")
-            ComplianceText(text: "【合规红线】所有训练数据保存在本地，不会传输至任何远程服务器。")
-        }
+        ComplianceText(text: "训练数据仅作个人记录，保存在本机并随账号同步至服务器。本应用不提供个性化训练计划或健康指导。")
     }
 
     // MARK: - Helpers
@@ -1718,7 +1588,8 @@ struct MedicationTendonRiskAlertView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 0) {
+        // 【UI 01｜修正】风险与权限说明允许滚动，避免确认按钮在小屏被截断。
+        ScrollView {
             // 顶部免责声明条（复用CommonAlert.h 统一规范）
             HStack(spacing: AppleGlassStyle.spacingXS) {
                 Image(systemName: "info.circle")
@@ -1778,7 +1649,7 @@ struct MedicationTendonRiskAlertView: View {
                 } label: {
                     Text("我已知晓")
                         .font(.headline.weight(.semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(AppleGlassStyle.onAction)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AppleGlassStyle.spacingSM)
                         .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
@@ -1792,7 +1663,7 @@ struct MedicationTendonRiskAlertView: View {
         .padding(.vertical, AppleGlassStyle.spacingMD)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppleGlassStyle.groupedBackground)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
     }
 }
 
@@ -1805,7 +1676,8 @@ struct TFCCWristRiskAlertView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 0) {
+        // 【UI 01｜修正】风险与权限说明允许滚动，避免确认按钮在小屏被截断。
+        ScrollView {
             // 顶部免责声明条
             HStack(spacing: AppleGlassStyle.spacingXS) {
                 Image(systemName: "info.circle")
@@ -1873,7 +1745,7 @@ struct TFCCWristRiskAlertView: View {
                 } label: {
                     Text("我已知晓")
                         .font(.headline.weight(.semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(AppleGlassStyle.onAction)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AppleGlassStyle.spacingSM)
                         .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
@@ -1887,135 +1759,53 @@ struct TFCCWristRiskAlertView: View {
         .padding(.vertical, AppleGlassStyle.spacingMD)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppleGlassStyle.groupedBackground)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
     }
 }
 
-// MARK: - TrainView Extension：液态玻璃泡泡overlay
-
-extension TrainView {
-
-    // 新增：液态玻璃悬浮泡泡覆盖层 — 全屏透明遮罩+泡泡面板
-    var muscleGlassBubbleOverlay: some View {
-        // 【解耦改动】muscleSubGroupMap → workoutClassService.muscleSubGroupMap
-        let subs = workoutClassService.muscleSubGroupMap[activeBubbleMuscle] ?? []
-        return ZStack {
-            // 半透明遮罩，点击关闭泡泡
-            Color.black.opacity(0.15)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    // 手指松开确认当前高亮细分
-                    confirmCurrentDrag(subs)
-                }
-
-            // 泡泡面板主体
-            VStack {
-                Spacer().frame(height: 300)
-                MuscleSubLiquidGlassBubble(
-                    mainMuscle: activeBubbleMuscle,
-                    subGroups: subs,
-                    dragIndex: $bubbleDragIndex,
-                    onRelease: { confirmCurrentDrag(subs) }
-                )
-                Spacer()
-            }
-            .padding(.horizontal, AppleGlassStyle.spacingLG)
-        }
-    }
-
-    /// 手指松开后确认选中当前滑动高亮的细分肌群
-    private func confirmCurrentDrag(_ subs: [String]) {
-        guard showMuscleGlassBubble else { return }
-        if !subs.isEmpty {
-            let idx = min(bubbleDragIndex, subs.count - 1)
-            let picked = subs[idx]
-            if !confirmedSubMuscles.contains(picked) {
-                // 【动作搜索】手动确认细分肌群视为用户主动调整
-                userManuallyAdjusted = true
-                confirmedSubMuscles.append(picked)
-            }
-        }
-        showMuscleGlassBubble = false
-    }
-}
-
-// MARK: - 新增：液态玻璃悬浮泡泡视图
-// 适配项目统一液态玻璃视觉规范的悬浮泡泡面板，承载当前肌群二级细分选项，支持手指滑动选区
-// 复用现有muscleSubGroupMap映射适配层，预留RAG运动肌群数据库替换注释
-
-struct MuscleSubLiquidGlassBubble: View {
-    let mainMuscle: MuscleGroup
-    let subGroups: [String]
-    @Binding var dragIndex: Int
-    var onRelease: () -> Void
+// 【UI 01｜更新】按自然日展示最近七天的训练，勾选表示当天有记录。点击整块可进入月历。
+private struct TrainingWeekView: View {
+    let records: [TrainingRecordModel]
 
     var body: some View {
-        VStack(spacing: 0) {
-            if subGroups.isEmpty {
-                // 全身综合训练无细分肌群
-                Text("全身综合训练无细分肌群")
-                    .font(.subheadline)
-                    .foregroundColor(AppleGlassStyle.textSecondary)
-                    .padding(AppleGlassStyle.spacingMD)
-            } else {
-                // 一级肌群名称提示
-                Text("\(mainMuscle.displayName) 细分")
-                    .font(.caption2)
-                    .foregroundColor(AppleGlassStyle.textTertiary)
-                    .padding(.horizontal, AppleGlassStyle.spacingSM)
-                    .padding(.top, AppleGlassStyle.spacingXS)
-
-                // 横向滚动细分选项列表，支持滑动跟踪
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: AppleGlassStyle.spacingSM) {
-                        ForEach(subGroups.indices, id: \.self) { idx in
-                            Text(subGroups[idx])
-                                .font(.caption.weight(dragIndex == idx ? .bold : .regular))
-                                .foregroundColor(dragIndex == idx ? .white : AppleGlassStyle.textPrimary)
-                                .padding(.horizontal, AppleGlassStyle.spacingSM)
-                                .padding(.vertical, AppleGlassStyle.spacingXS)
-                                .background(
-                                    dragIndex == idx ? AppleGlassStyle.accent : AppleGlassStyle.accent.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall)
-                                )
-                                .id(idx)
-                        }
-                    }
-                    .padding(.horizontal, AppleGlassStyle.spacingSM)
-                    .padding(.vertical, AppleGlassStyle.spacingSM)
-                }
-                .frame(height: 50)
-
-                // 操作提示
-                Text("👆 横向滑动选择 · 松手确认")
-                    .font(.caption2)
-                    .foregroundColor(AppleGlassStyle.textTertiary)
-                    .padding(.bottom, AppleGlassStyle.spacingXS)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let days = (-6...0).compactMap { calendar.date(byAdding: .day, value: $0, to: today) }
+        let trained = Set(records.map { calendar.startOfDay(for: $0.createdAt) })
+        let count = days.filter { trained.contains($0) }.count
+        let todayCount = records.filter { calendar.isDate($0.createdAt, inSameDayAs: today) }.count
+        return VStack(alignment: .leading, spacing: 16) {
+            FitRow {
+                Text("近 7 天训练 \(count) 天").font(.title3.bold())
+            } trailing: {
+                Label("今日 \(todayCount) 条", systemImage: "calendar")
+                    .font(.subheadline).foregroundStyle(AppleGlassStyle.mint)
             }
+            HStack(spacing: 3) {
+                ForEach(days, id: \.self) { day in
+                    let active = trained.contains(day)
+                    VStack(spacing: 8) {
+                        Text(day == today ? "今" : day.formatted(.dateTime.weekday(.narrow).locale(Locale(identifier: "zh_CN"))))
+                            .font(.footnote).foregroundStyle(.white.opacity(0.82))
+                        ZStack {
+                            Circle().fill(active ? AppleGlassStyle.mint : Color.white.opacity(0.10))
+                            if active {
+                                Image(systemName: "checkmark").font(.footnote.bold()).foregroundStyle(AppleGlassStyle.ink)
+                            } else {
+                                Text("\(calendar.component(.day, from: day))").font(.footnote.weight(.medium))
+                            }
+                        }
+                        .frame(maxWidth: 34).aspectRatio(1, contentMode: .fit)
+                        .overlay(Circle().strokeBorder(day == today ? AppleGlassStyle.mint : Color.clear, lineWidth: 2))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(day.formatted(date: .abbreviated, time: .omitted))，\(active ? "有训练" : "无记录")")
+                }
+            }
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)
         }
-        .background(
-            RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                .fill(.ultraThinMaterial)
-                .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                .stroke(AppleGlassStyle.accent.opacity(0.15), lineWidth: 0.5)
-        )
-        // 拖拽手势：手指横向滑动实时更新高亮索引，松开确认
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    guard !subGroups.isEmpty else { return }
-                    let stepWidth: CGFloat = 90
-                    let rawIdx = Int((value.location.x + stepWidth / 2) / stepWidth)
-                    let clamped = max(0, min(rawIdx, subGroups.count - 1))
-                    dragIndex = clamped
-                }
-                .onEnded { _ in
-                    onRelease()
-                }
-        )
+        .fitHero()
     }
 }
 

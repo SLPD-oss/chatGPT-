@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 
 // MARK: - DietView
-// //【合规隔离红线】Diet data is stored locally only.
+// 【UI 01｜修正】界面说明与已有的本地保存、账号同步行为一致。
 // //【合规隔离红线】No medical nutrition therapy or prescribed diet plans.
 
 struct DietView: View {
@@ -51,8 +51,13 @@ struct DietView: View {
     @State private var editingCaffeine: Double = 0
     @State private var editingWater: Double = 0
     @State private var editingSugar: Double = 0
-    /// 记录上一次餐次类型，防止首次onAppear误触发onChange保存空数据
-    @State private var lastMealType: MealType? = nil
+    // 【UI 01｜更新】把长表单移入独立面板，未提交的编辑状态留在本页。
+    // 【UI 01｜更新】仅主动添加时触发成功反馈，不把后台同步当成用户操作。
+    @State private var entryFeedback = 0
+    @State private var showingEntry = false
+    @State private var showingNutrition = false
+    @State private var confirmDailyEntry = false
+    @FocusState private var editingField: String?
     @State private var kcal: Double = 0
     @State private var servingAmount: Double = 1
     @State private var servingUnit: String = "份"
@@ -61,6 +66,7 @@ struct DietView: View {
     @State private var showCameraSheet: Bool = false
     @State private var showRecognitionComplianceAlert: Bool = false
     @State private var recognitionFoodName: String = ""
+    @State private var pendingRecognitionNotice = false
 
     // 【饮食页面新增钠摄入指标】钠摄入追踪
     @State private var sodiumTotalMg: Double = 0
@@ -79,8 +85,9 @@ struct DietView: View {
         return mealRecords.filter { $0.mealType == selectedMealType }
     }
 
-    private var macroSummary: MacroSummary {
-        MacroSummary.from(filteredRecords)
+    // 【UI 01｜修正】今日概览和餐次筛选分开，切换列表不再把单餐总量当作全天数据。
+    private var todaySummary: MacroSummary {
+        MacroSummary.from(mealRecords.filter { Calendar.current.isDateInToday($0.createdAt) })
     }
 
     // 【解耦改动】NutritionTargets.loadFromStorage() → NutritionTargetsRepository.load()
@@ -91,21 +98,31 @@ struct DietView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: AppleGlassStyle.spacingMD) {
+                VStack(alignment: .leading, spacing: 18) {
+                    FitHeading(title: "饮食") {
+                        FitIconButton(title: "营养目标说明", icon: "info.circle") { showingNutrition = true }
+                    }
                     macroProgressCards
-                    mealTypeFilter
-                    foodEntryCard
+                    Button { showingEntry = true } label: {
+                        Label("记录食物", systemImage: "plus")
+                    }
+                    .buttonStyle(FitPrimaryButtonStyle())
                     mealLogList
                     bottomDisclaimer
                 }
-                .padding(AppleGlassStyle.spacingMD)
+                .fitPage()
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(AppleGlassStyle.groupedBackground)
-            .navigationTitle("饮食")
-            // 【本次修复｜业务：首屏默认早餐初始化未存数据，早→午餐首次切换数据错乱BUG】
-            // 页面首次载入时，默认选中早餐的初始数据存入早餐专属存储区，确保后续onChange切换可正确保存/加载
+            .toolbar(.hidden, for: .navigationBar)
+            .alert("营养目标", isPresented: $showingNutrition) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("今日摄入只汇总今天的饮食记录。目标优先使用已保存的营养方案，缺少方案时根据身体数据估算。餐次筛选只影响下方记录。")
+            }
+            .sensoryFeedback(.success, trigger: entryFeedback)
+            .sheet(isPresented: $showingEntry) { entrySheet }
             .onAppear {
-                saveEditingNutrients(to: .breakfast)
                 // 【网络层对接】从本地持久化加载饮食记录
                 if let data = UserDefaults.standard.data(forKey: mealRecordsStorageKey),
                    let saved = try? JSONDecoder().decode([MealRecordModel].self, from: data) {
@@ -117,14 +134,6 @@ struct DietView: View {
                 Task {
                     await loadMealsFromAPI()
                 }
-            }
-            // 相机拍照sheet
-            .sheet(isPresented: $showCameraSheet) {
-                cameraPlaceholderView
-            }
-            // AI识别完成合规弹窗
-            .sheet(isPresented: $showRecognitionComplianceAlert) {
-                recognitionCompliancePopover
             }
             // 【本次新增｜饮食记录删除】长按删除二次确认弹窗
             .alert("删除这条饮食记录？", isPresented: Binding(
@@ -159,156 +168,113 @@ struct DietView: View {
         UserDefaults.standard.set(todayKcal, forKey: dailyKcalIntakeKey)
     }
 
-    // MARK: - 【饮食营养素可视化渲染】Macro Progress Cards（膳食纤维+热量独立进度条）
-    // 【修复红色阻断报错】补return关键字 + VStack包裹LazyVGrid和热量独立卡片解决opaque类型推断
+    // 【UI 01｜更新】首屏集中显示热量与三大营养素。其余指标按需展开，保留饮水联动和咖啡换算。
     private var macroProgressCards: some View {
-        // 优先读取身体录入页营养目标，无存储时回退体重估算
-        let proteinTarget = nutritionTargets?.proteinG ?? bodyData.weightKg * 2.0
-        let fatTarget = nutritionTargets?.fatG ?? bodyData.weightKg * 1.0
-        let carbsTarget = nutritionTargets?.carbsG ?? bodyData.weightKg * 4.0
-        let fiberTarget = nutritionTargets?.fiberG ?? 25.0
-        let kcalTarget = nutritionTargets?.dailyKcal ?? bodyData.bmr * 1.55
-        let sodiumTarget = PhysiologyCalcTool.sodiumDailyMaxMg
-        // 咖啡因 = 食物自带 + 咖啡换算
-        let caffeineTarget = PhysiologyCalcTool.caffeineDailyMaxMg
-        let coffeeCaffeine = PhysiologyCalcTool.convertCoffeeMlToCaffeine(ml: coffeeMlInput)
-        let totalCaffeine = caffeineTotalMg + coffeeCaffeine
-        // 【修复肌酸饮水单次同步BUG｜改动业务：饮水目标、文案全绑定全局肌酸单例，@Published自动广播刷新】
-        let waterTarget = creatineManager.waterTargetLiters
-        let waterHintText = creatineManager.waterDescText
-
-        return VStack(spacing: AppleGlassStyle.spacingSM) {
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: AppleGlassStyle.spacingSM),
-                    GridItem(.flexible(), spacing: AppleGlassStyle.spacingSM)
-                ],
-                spacing: AppleGlassStyle.spacingSM
-            ) {
-                enhancedMacroCard(title: "蛋白质", consumed: macroSummary.totalProtein, target: proteinTarget, unit: "g", color: .blue, icon: "fish.fill")
-                enhancedMacroCard(title: "脂肪", consumed: macroSummary.totalFat, target: fatTarget, unit: "g", color: .orange, icon: "drop.fill")
-                enhancedMacroCard(title: "碳水", consumed: macroSummary.totalCarbs, target: carbsTarget, unit: "g", color: .green, icon: "leaf.fill")
-                enhancedMacroCard(title: "膳食纤维", consumed: macroSummary.totalFiber, target: fiberTarget, unit: "g", color: .brown, icon: "chart.bar.doc.horizontal.fill")
-                // 【改造钠摄入卡片为小方框布局】并入主营养素Grid，和蛋白/碳水同款样式
-                enhancedMacroCard(title: "钠(盐分)", consumed: sodiumTotalMg, target: sodiumTarget, unit: "mg", color: .purple, icon: "bolt.heart.fill")
-                // 【改造咖啡因摄入卡片为小方框布局】并入主营养素Grid，和其余卡片统一
-                enhancedMacroCard(title: "咖啡因", consumed: totalCaffeine, target: caffeineTarget, unit: "mg", color: .brown, icon: "cup.and.saucer.fill")
-                // 【DietView饮水量卡片动态更新推荐值+提示小字】自定义卡片含动态备注
-                waterHintCard(title: "饮水量", consumed: waterTotalL, target: waterTarget, unit: "L", color: .cyan, icon: "drop.fill", hintText: waterHintText)
-                // 【录入面板新增添加糖(g)调节控件】添加糖小方框卡片，WHO上限25g
-                enhancedMacroCard(title: "添加糖", consumed: addedSugarTotalG, target: addedSugarDailyMaxG, unit: "g", color: .pink, icon: "birthday.cake.fill")
+        let totals = todaySummary
+        let targets = nutritionTargets
+        let kcal = targets?.dailyKcal ?? (bodyData.heightCm > 0 && bodyData.weightKg > 0 ? bodyData.bmr * 1.55 : 0)
+        return VStack(spacing: 14) {
+            FitRow {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("今日摄入", systemImage: "flame")
+                        .font(.subheadline.weight(.medium)).foregroundStyle(AppleGlassStyle.mint)
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("\(totals.totalKcal, specifier: "%.0f")")
+                            .font(.system(.largeTitle, design: .rounded).bold()).monospacedDigit()
+                        Text("kcal").font(.headline)
+                    }
+                    if kcal > 0 {
+                        Text("目标 \(kcal, specifier: "%.0f") kcal").font(.subheadline)
+                        Text("\(totals.totalKcal > kcal ? "超出" : "剩余") \(abs(kcal - totals.totalKcal), specifier: "%.0f") kcal")
+                            .font(.subheadline.bold()).foregroundStyle(AppleGlassStyle.mint)
+                    } else {
+                        Text("录入身体数据后查看目标").font(.footnote)
+                    }
+                }
+            } trailing: {
+                FitRing(icon: "flame.fill", value: totals.totalKcal, target: kcal)
             }
-            // 热量独立进度条（单行全宽）
-            enhancedMacroCard(title: "热量", consumed: macroSummary.totalKcal, target: kcalTarget, unit: "kcal", color: .red, icon: "flame.fill")
-            // 咖啡毫升录入行（小字，紧跟咖啡因卡片下方）
-            coffeeMlInputRow
-        }
-    }
+            .fitHero()
 
-    // 【改造咖啡因摄入卡片为小方框布局】咖啡ml手动录入行，紧跟Grid下方
-    private var coffeeMlInputRow: some View {
-        HStack(spacing: 4) {
-            Text("咖啡毫升录入:").font(.system(size: 9)).foregroundColor(AppleGlassStyle.textTertiary)
-            TextField("0", value: $coffeeMlInput, format: .number)
-                .keyboardType(.numberPad)
-                .multilineTextAlignment(.center)
-                .font(.system(size: 10, weight: .medium))
-                .frame(width: 50)
-            Text("ml").font(.system(size: 9)).foregroundColor(AppleGlassStyle.textTertiary)
-            Spacer()
-            Text("≈ \(String(format: "%.0f", PhysiologyCalcTool.convertCoffeeMlToCaffeine(ml: coffeeMlInput)))mg咖啡因")
-                .font(.system(size: 8)).foregroundColor(AppleGlassStyle.accent)
-        }
-        .padding(.horizontal, 4)
-    }
-
-    // 【DietView饮水量卡片动态更新推荐值+提示小字】带动态备注文案的饮水卡片（复用enhancedMacroCard布局+底部提示）
-    private func waterHintCard(title: String, consumed: Double, target: Double, unit: String, color: Color, icon: String, hintText: String) -> some View {
-        let consumedVal = String(format: "%.1f", consumed)
-        let targetVal = String(format: "%.1f", target)
-        let remaining = max(target - consumed, 0)
-        let ratio = target > 0 ? min(consumed / target, 1.0) : 0.0
-
-        return VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-            HStack {
-                Image(systemName: icon).font(.caption).foregroundStyle(color)
-                Text(title).font(.caption.weight(.medium)).foregroundStyle(AppleGlassStyle.textSecondary)
-                Spacer()
-                Text("每日推荐: \(targetVal)\(unit)")
-                    .font(.system(size: 8)).foregroundStyle(AppleGlassStyle.textTertiary)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(consumedVal).font(.title2.weight(.bold)).foregroundStyle(ratio > 1.0 ? Color.red : AppleGlassStyle.textPrimary)
-                Text("/ \(targetVal) \(unit)")
-                    .font(.caption2).foregroundStyle(AppleGlassStyle.textTertiary)
-            }
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.12)).frame(height: 6)
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(ratio > 1.0 ? Color.red : color)
-                        .frame(width: CGFloat(ratio) * geometry.size.width, height: 6)
+            VStack(spacing: 12) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 86), spacing: 12)], spacing: 16) {
+                    macro("蛋白质", totals.totalProtein, targets?.proteinG ?? bodyData.weightKg * 2, AppleGlassStyle.accent)
+                    macro("脂肪", totals.totalFat, targets?.fatG ?? bodyData.weightKg, AppleGlassStyle.amber)
+                    macro("碳水", totals.totalCarbs, targets?.carbsG ?? bodyData.weightKg * 4, AppleGlassStyle.ocean)
+                }
+                Divider()
+                DisclosureGroup {
+                    nutrientDetails(fiber: totals.totalFiber, fiberTarget: targets?.fiberG ?? 25)
+                } label: {
+                    Label("更多营养与饮水", systemImage: "list.bullet").font(.subheadline.bold())
+                        .frame(minHeight: 44)
                 }
             }
-            .frame(height: 6)
-            Text("剩余: \(String(format: "%.1f", remaining))\(unit)")
-                .font(.system(size: 8)).foregroundStyle(AppleGlassStyle.textTertiary)
-            // 【DietView饮水量卡片动态更新推荐值+提示小字】动态备注文案
-            Text(hintText)
-                .font(.system(size: 7)).foregroundStyle(color.opacity(0.7))
+            .fitCard()
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
     }
 
-    /// 【饮食营养素可视化渲染】增强版营养素卡片：每日推荐标签 + 进度条 + 剩余额度
-    private func enhancedMacroCard(title: String, consumed: Double, target: Double, unit: String, color: Color, icon: String) -> some View {
-        let consumedVal = String(format: "%.0f", consumed)
-        let targetVal = String(format: "%.0f", target)
-        let remaining = max(target - consumed, 0)
-        let ratio = target > 0 ? min(consumed / target, 1.0) : 0.0
-
-        return VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-            HStack {
-                Image(systemName: icon).font(.caption).foregroundStyle(color)
-                Text(title).font(.caption.weight(.medium)).foregroundStyle(AppleGlassStyle.textSecondary)
-                Spacer()
-                // 每日推荐小字标签
-                Text("每日推荐: \(targetVal)\(unit)")
-                    .font(.system(size: 8)).foregroundStyle(AppleGlassStyle.textTertiary)
-            }
-
-            // 双数值行：已摄入 / 推荐
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(consumedVal).font(.title2.weight(.bold)).foregroundStyle(ratio > 1.0 ? Color.red : AppleGlassStyle.textPrimary)
-                Text("/ \(targetVal) \(unit)")
-                    .font(.caption2).foregroundStyle(AppleGlassStyle.textTertiary)
-            }
-
-            // 进度条
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.12)).frame(height: 6)
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(ratio > 1.0 ? Color.red : color)
-                        .frame(width: CGFloat(ratio) * geometry.size.width, height: 6)
-                }
-            }
-            .frame(height: 6)
-
-            // 剩余可摄入额度
-            Text("剩余可摄入: \(String(format: "%.0f", remaining))\(unit)")
-                .font(.system(size: 8)).foregroundStyle(remaining > 0 ? AppleGlassStyle.textTertiary : Color.red)
+    private func macro(_ name: String, _ consumed: Double, _ goal: Double, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(name).font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+            Text("\(consumed, specifier: "%.0f") g").font(.title3.bold()).monospacedDigit()
+            FitMeter(value: consumed, target: goal, color: color)
+            Text(goal > 0 ? String(format: "目标 %.0f g", goal) : "暂无目标")
+                .font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func nutrientDetails(fiber: Double, fiberTarget: Double) -> some View {
+        let coffee = PhysiologyCalcTool.convertCoffeeMlToCaffeine(ml: coffeeMlInput)
+        return VStack(alignment: .leading, spacing: 16) {
+            nutrientLine("膳食纤维", fiber, fiberTarget, "g")
+            nutrientLine("钠", sodiumTotalMg, PhysiologyCalcTool.sodiumDailyMaxMg, "mg", limit: true)
+            nutrientLine("添加糖", addedSugarTotalG, addedSugarDailyMaxG, "g", limit: true)
+            nutrientLine("饮水", waterTotalL, creatineManager.waterTargetLiters, "L")
+            Text(creatineManager.waterDescText).font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            nutrientLine("咖啡因", caffeineTotalMg + coffee, PhysiologyCalcTool.caffeineDailyMaxMg, "mg", limit: true)
+            HStack {
+                Text("咖啡").font(.subheadline)
+                TextField("0", value: $coffeeMlInput, format: .number)
+                    .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                    .fitField().accessibilityLabel("咖啡毫升数")
+                Text("mL")
+            }
+            Text("折合约 \(coffee, specifier: "%.0f") mg 咖啡因")
+                .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            // 【UI 01｜修正】这三项沿用现有的界面临时累计值，不将其表述为可跨设备恢复的历史数据。
+            Text("钠、添加糖和咖啡因仅累计本次使用中录入的数值。")
+                .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+        }
+        .padding(.top, 8)
+    }
+
+    // 【UI 01｜修正】上限与目标分开标注，在进度截断前判断是否超出，避免超量提示永不出现。
+    private func nutrientLine(_ name: String, _ value: Double, _ goal: Double, _ unit: String, limit: Bool = false) -> some View {
+        let over = goal > 0 && value > goal
+        return VStack(spacing: 6) {
+            FitRow {
+                Text(name).font(.subheadline.weight(.semibold))
+            } trailing: {
+                Text("\(value.formatted()) / \(limit ? "上限" : "目标") \(goal.formatted()) \(unit)")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(over && limit ? Color.red : AppleGlassStyle.textSecondary)
+            }
+            FitMeter(value: value, target: goal, color: over && limit ? .red : AppleGlassStyle.accent)
+            if over && limit {
+                Text("超出 \((value - goal).formatted()) \(unit)").font(.footnote).foregroundStyle(.red)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Meal Type Filter（中文标签）—【删除餐次栏补剂Tab标签】仅保留4餐次
     private var mealTypeFilter: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                FilterChip(label: "全部餐次", isSelected: selectedMealType == nil) { selectedMealType = nil }
+            HStack(spacing: 6) {
+                FilterChip(label: "全部", isSelected: selectedMealType == nil) { selectedMealType = nil }
                 ForEach(MealType.allCases.filter { $0 != .supplement }) { type in
                     FilterChip(label: type.displayName, isSelected: selectedMealType == type) { selectedMealType = type }
                 }
@@ -317,30 +283,56 @@ struct DietView: View {
         }
     }
 
-    // MARK: - Food Entry Card（相机识别 + 营养素微调 + 热量自动计算）
-    private var foodEntryCard: some View {
-        VStack(spacing: AppleGlassStyle.spacingSM) {
-            Text("记录食物")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(AppleGlassStyle.textSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    // 【UI 01｜更新】相机演示与估算告知由正在显示的表单呈现，避免和录入面板争用同一个 sheet。
+    private var entrySheet: some View {
+        NavigationStack {
+            ScrollView {
+                foodEntryCard.fitPage()
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(AppleGlassStyle.groupedBackground)
+            .navigationTitle("记录食物")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("收起") { showingEntry = false }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { editingField = nil }
+                }
+            }
+            // 【UI 01｜修正】等相机演示面板完全关闭再显示估算告知，避免按固定延迟连续弹窗。
+            .sheet(isPresented: $showCameraSheet, onDismiss: {
+                if pendingRecognitionNotice {
+                    pendingRecognitionNotice = false
+                    showRecognitionComplianceAlert = true
+                }
+            }) { cameraPlaceholderView }
+            .sheet(isPresented: $showRecognitionComplianceAlert) { recognitionCompliancePopover }
+            .confirmationDialog("汇总四餐草稿？", isPresented: $confirmDailyEntry, titleVisibility: .visible) {
+                Button("汇总并记录") {
+                    quickAddToDailyTotal()
+                    entryFeedback += 1
+                    selectedMealType = nil
+                    showingEntry = false
+                }
+            } message: {
+                Text("将四餐草稿合并为一条加餐记录，原草稿保留。重复提交会重复计入。")
+            }
+        }
+    }
 
+    private var foodEntryCard: some View {
+        VStack(spacing: 14) {
             // 食物名称 + 相机按钮
             HStack(spacing: AppleGlassStyle.spacingSM) {
                 TextField("食物名称", text: $foodName)
-                    .textFieldStyle(.plain)
-                    .padding(AppleGlassStyle.spacingSM)
-                    .background(Color(.systemFill).opacity(0.2), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-
-                // 新增相机拍照识别食物控件，内置后端食物识别算法接口适配层
-                Button {
+                    .focused($editingField, equals: "食物名称")
+                    .fitField()
+                FitIconButton(title: "拍照识别食物（演示）", icon: "camera.fill") {
+                    editingField = nil
                     showCameraSheet = true
-                } label: {
-                    Image(systemName: "camera.fill")
-                        .font(.body)
-                        .foregroundColor(AppleGlassStyle.accent)
-                        .frame(width: 40, height: 40)
-                        .background(AppleGlassStyle.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
                 }
             }
 
@@ -351,21 +343,10 @@ struct DietView: View {
                 }
             }
             .pickerStyle(.segmented)
-            // 【修复首餐切换数据清零BUG｜故障根源：lastMealType初始nil分支跳过首次存数据逻辑】
-            .onChange(of: entryMealType) {
-                if lastMealType == nil {
-                    // 首次切换：先保存当前初始餐的录入数据，再赋值标记，再加载新餐
-                    // 【本次修复｜业务：nil分支save入参存餐目标错误，早午首次切换数据错乱清零BUG】
-                    // entryMealType在onChange触发时已变为新餐(午餐)，传入save导致早餐数据错存入午餐存储区；固定传入.breakfast(页面默认初始餐)精准存入早餐专属存储
-                    saveEditingNutrients(to: .breakfast)
-                    lastMealType = entryMealType
-                    loadEditingNutrients()
-                } else {
-                    // 后续切换：①先存旧餐→②更新标记→③再加载新餐
-                    saveEditingNutrients(to: lastMealType!)
-                    lastMealType = entryMealType
-                    loadEditingNutrients()
-                }
+            // 【UI 01｜修正】切餐直接按旧值保存，避免收起表单或切回标签时把其他餐的草稿写进早餐。
+            .onChange(of: entryMealType) { previous, _ in
+                saveEditingNutrients(to: previous)
+                loadEditingNutrients()
             }
 
             // AI识别合规声明（常驻提示）
@@ -374,66 +355,43 @@ struct DietView: View {
                 .foregroundColor(AppleGlassStyle.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            // 【拆分四餐独立数据｜改动：四大营养素录入控件绑定当前餐次editing变量】四大营养素录入行：蛋白质 + 脂肪
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                nutrientStepperRow(icon: "fish.fill", label: "蛋白质", value: $editingProtein, unit: "g", step: 5, color: .blue)
-                nutrientStepperRow(icon: "drop.fill", label: "脂肪", value: $editingFat, unit: "g", step: 5, color: .orange)
+            // 【UI 01｜修正】逐行排版，数值直接输入或按原步长调节，避免双列控件在窄屏互相遮挡。
+            VStack(spacing: 8) {
+                nutrientStepperRow("蛋白质", value: $editingProtein, unit: "g", step: 5)
+                nutrientStepperRow("脂肪", value: $editingFat, unit: "g", step: 5)
+                nutrientStepperRow("碳水", value: $editingCarbs, unit: "g", step: 10)
+                nutrientStepperRow("膳食纤维", value: $editingFiber, unit: "g", step: 2)
+                Divider()
+                nutrientStepperRow("钠", value: $editingSodium, unit: "mg", step: 10)
+                nutrientStepperRow("咖啡因", value: $editingCaffeine, unit: "mg", step: 10)
+                nutrientStepperRow("饮水量", value: $editingWater, unit: "L", step: 0.1)
+                nutrientStepperRow("添加糖", value: $editingSugar, unit: "g", step: 1)
             }
-            // 碳水 + 膳食纤维
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                nutrientStepperRow(icon: "leaf.fill", label: "碳水", value: $editingCarbs, unit: "g", step: 10, color: .green)
-                nutrientStepperRow(icon: "chart.bar.doc.horizontal.fill", label: "膳食纤维", value: $editingFiber, unit: "g", step: 2, color: .brown)
-            }
-            // 【拆分四餐独立数据｜改动：钠/咖啡因录入控件绑定当前餐次editing变量】【录入面板新增钠(mg)调节控件】钠±调节，步长10mg，不参与热量换算
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                nutrientStepperRow(icon: "bolt.heart.fill", label: "钠（盐分）", value: $editingSodium, unit: "mg", step: 10, color: .purple)
-                // 【录入面板新增咖啡因(mg)调节控件】咖啡因±调节，步长10mg，不参与热量换算
-                nutrientStepperRow(icon: "cup.and.saucer.fill", label: "咖啡因", value: $editingCaffeine, unit: "mg", step: 10, color: .brown)
-            }
-            // 【录入面板新增饮水量调节控件】饮水±调节，步长0.1L，不参与热量换算
-            // 【录入面板新增添加糖(g)调节控件】添加糖±调节，步长1g，不参与热量换算
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                // 【拆分四餐独立数据｜改动：录入控件绑定当前餐次editing变量】
-                nutrientStepperRow(icon: "drop.fill", label: "饮水量", value: $editingWater, unit: "L", step: 0.1, color: .cyan)
-                nutrientStepperRow(icon: "birthday.cake.fill", label: "糖", value: $editingSugar, unit: "g", step: 1, color: .pink)
-            }
+            .fitCard()
 
             // 热量只读展示（自动计算，禁止手动编辑）
             // 热量经典换算公式：蛋白质×4 + 脂肪×9 + 碳水×4 + 膳食纤维×2 + 糖×4
             // 【拆分四餐独立数据｜改动：热量计算使用当前餐次editing变量，仅展示当前选中餐的即时热量】
             let autoKcal = editingProtein * 4 + editingFat * 9 + editingCarbs * 4 + editingFiber * 2 + editingSugar * 4
             HStack {
-                Image(systemName: "flame.fill").font(.caption).foregroundColor(.red)
+                Image(systemName: "flame.fill").font(.body).foregroundColor(AppleGlassStyle.accent)
                 Text("热量（自动计算）")
                     .font(.caption).foregroundColor(AppleGlassStyle.textTertiary)
                 Spacer()
                 Text(String(format: "%.0f", autoKcal))
-                    .font(.title3.weight(.bold)).foregroundColor(.red)
+                    .font(.title3.weight(.bold)).foregroundColor(AppleGlassStyle.textPrimary)
                 Text("kcal").font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
             }
             .padding(AppleGlassStyle.spacingSM)
-            .background(Color.red.opacity(0.05), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-
-            // 【新增一键录入全天总摄入按钮与逻辑】无需选定餐次，直接叠加至全天总摄入
-            Button {
-                quickAddToDailyTotal()
-            } label: {
-                Label("一键录入至全天总摄入", systemImage: "square.and.arrow.down.on.square.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, AppleGlassStyle.spacingSM)
-                    .background(Color.orange, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-            }
+            .background(AppleGlassStyle.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
 
             // 【拆分四餐独立数据｜改动：添加食物仅保存当前选中餐次的录入数据，不影响其余三餐】添加食物按钮
             Button {
-                let finalKcal = editingProtein * 4 + editingFat * 9 + editingCarbs * 4 + editingFiber * 2 + editingSugar * 4
                 let record = MealRecordModel(
                     foodName: foodName, mealType: entryMealType,
                     proteinGrams: editingProtein, fatGrams: editingFat, carbsGrams: editingCarbs,
                     dietaryFiber: editingFiber > 0 ? editingFiber : nil,
-                    kcal: finalKcal, servingAmount: servingAmount, servingUnit: servingUnit,
+                    kcal: autoKcal, servingAmount: servingAmount, servingUnit: servingUnit,
                     recognitionSource: nil, createdAt: Date()
                 )
                 mealRecords.insert(record, at: 0)
@@ -457,54 +415,41 @@ struct DietView: View {
                     await syncToBackend()
                 }
                 resetFoodFields()
+                entryFeedback += 1
+                selectedMealType = nil
+                showingEntry = false
             } label: {
-                Label("添加食物", systemImage: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, AppleGlassStyle.spacingSM)
-                    .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
+                Label("添加到\(entryMealType.displayName)", systemImage: "checkmark")
             }
-            .disabled(foodName.isEmpty)
-            .opacity(foodName.isEmpty ? 0.5 : 1.0)
+            .buttonStyle(FitPrimaryButtonStyle())
+            .disabled(foodName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button("汇总四餐草稿并记录") { confirmDailyEntry = true }
+                .frame(minHeight: 44)
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
     }
 
-    // 新增独立营养素加减微调控件，替代原macroEntryField
-    private func nutrientStepperRow(icon: String, label: String, value: Binding<Double>, unit: String, step: Double, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-            HStack(spacing: 2) {
-                Image(systemName: icon).font(.caption2).foregroundStyle(color)
-                Text(label).font(.caption2).foregroundStyle(AppleGlassStyle.textTertiary)
-            }
-            HStack(spacing: 2) {
-                Button {
+    private func nutrientStepperRow(_ label: String, value: Binding<Double>, unit: String, step: Double) -> some View {
+        FitRow {
+            Text("\(label) (\(unit))").font(.subheadline)
+        } trailing: {
+            HStack(spacing: 4) {
+                FitStepButton(label: "\(label) 减少 \(step.formatted()) \(unit)", plus: false) {
                     value.wrappedValue = max(0, value.wrappedValue - step)
-                } label: {
-                    Image(systemName: "minus.circle.fill")
-                        .font(.caption).foregroundStyle(color.opacity(0.6))
                 }
-                .buttonStyle(.plain)
+                .disabled(value.wrappedValue <= 0)
                 TextField("0", value: value, format: .number)
                     .keyboardType(.decimalPad)
+                    .focused($editingField, equals: label)
                     .multilineTextAlignment(.center)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(AppleGlassStyle.textPrimary)
-                    .frame(width: 44)
-                Button {
+                    .font(.headline.monospacedDigit())
+                    .frame(width: 76).frame(minHeight: 44)
+                    .accessibilityLabel("\(label) \(unit)")
+                FitStepButton(label: "\(label) 增加 \(step.formatted()) \(unit)", plus: true) {
                     value.wrappedValue += step
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.caption).foregroundStyle(color)
                 }
-                .buttonStyle(.plain)
-                Text(unit).font(.caption2).foregroundStyle(AppleGlassStyle.textTertiary)
             }
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(Color(.systemFill).opacity(0.06), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
     }
 
     // MARK: - Camera Placeholder（预留后端食物热量识别算法对接接口）
@@ -516,7 +461,7 @@ struct DietView: View {
                 .foregroundColor(AppleGlassStyle.textTertiary)
             Text("拍照识别食物（演示）")
                 .font(.headline).foregroundColor(AppleGlassStyle.textPrimary)
-            Text("此处为系统相机占位区域，拍照后将图像传输至后端食物热量识别算法，返回该食物全套营养素数据。\n当前演示阶段内置模拟识别数据用于效果预览。")
+            Text("演示使用食物名称估算营养信息，不会打开相机。请在保存前核对数值。")
                 .font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
                 .multilineTextAlignment(.center).padding(.horizontal, AppleGlassStyle.spacingLG)
             // 模拟识别按钮
@@ -525,7 +470,7 @@ struct DietView: View {
             } label: {
                 Label("模拟拍照识别", systemImage: "camera.shutter.button.fill")
                     .font(.body.weight(.medium))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(AppleGlassStyle.onAction)
                     .padding(.horizontal, AppleGlassStyle.spacingLG)
                     .padding(.vertical, AppleGlassStyle.spacingSM)
                     .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
@@ -547,6 +492,7 @@ struct DietView: View {
         Task {
             let result = await self.foodRecognitionService.recognizeFromAPI(foodName: self.foodName)
             await MainActor.run {
+                guard self.showCameraSheet else { return }
                 self.editingProtein = result.proteinGrams
                 self.editingFat = result.fatGrams
                 self.editingCarbs = result.carbsGrams
@@ -560,11 +506,9 @@ struct DietView: View {
     }
 
     private func closeCameraAndShowCompliance() {
-        showCameraSheet = false
         recognitionFoodName = foodName
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            showRecognitionComplianceAlert = true
-        }
+        pendingRecognitionNotice = true
+        showCameraSheet = false
     }
 
     // 新增食物识别合规声明弹窗：AI模型估算结果无法保证100%精准，仅作饮食参考
@@ -587,7 +531,7 @@ struct DietView: View {
                 }
                 Text("食物识别完成").font(.headline).foregroundColor(AppleGlassStyle.textPrimary)
                 VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                    Text("\"\(recognitionFoodName)\"的营养数值已由AI视觉模型估算并自动填充。")
+                    Text("\"\(recognitionFoodName)\"的营养估算值已填入表单。")
                         .font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
                     Text("该结果为模型估算值，无法保证100%精准。蛋白质/脂肪/碳水/膳食纤维四项数值均可手动微调，热量将根据调整后的数值自动重算。")
                         .font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
@@ -604,7 +548,7 @@ struct DietView: View {
                     showRecognitionComplianceAlert = false
                 } label: {
                     Text("我已知晓，开始微调")
-                        .font(.headline.weight(.semibold)).foregroundColor(.white)
+                        .font(.headline.weight(.semibold)).foregroundColor(AppleGlassStyle.onAction)
                         .frame(maxWidth: .infinity).padding(.vertical, AppleGlassStyle.spacingSM)
                         .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
                 }
@@ -617,44 +561,38 @@ struct DietView: View {
         .padding(.vertical, AppleGlassStyle.spacingMD)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppleGlassStyle.groupedBackground)
-        .presentationDetents([.medium])
+        .presentationDetents([.large])
     }
 
-    // MARK: - Meal Log List
+    // 【UI 01｜修正】筛选无结果时显示对应餐次，不再留下空白。保留筛选合计和删除确认。
     private var mealLogList: some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            if !filteredRecords.isEmpty {
-                Text("饮食记录").font(.headline).foregroundStyle(AppleGlassStyle.textPrimary)
-            }
-            ForEach(filteredRecords) { record in
-                MealLogRow(record: record)
-                    // 【本次新增｜饮食记录删除】长按弹出操作菜单：删除此记录
-                    .contextMenu {
-                        Button(role: .destructive) {
-                            pendingDeleteMeal = record
-                        } label: {
-                            Label("删除此记录", systemImage: "trash")
-                        }
-                    }
-            }
-            if mealRecords.isEmpty {
-                VStack(spacing: AppleGlassStyle.spacingMD) {
-                    Image(systemName: "takeoutbag.and.cup.and.straw")
-                        .font(.system(size: 40)).foregroundStyle(AppleGlassStyle.textTertiary)
-                    Text("暂无饮食记录").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
-                    Text("记录您的每一餐，追踪宏量营养素摄入").font(.caption).foregroundStyle(AppleGlassStyle.textTertiary)
+        let records = filteredRecords
+        let summary = MacroSummary.from(records)
+        return LazyVStack(alignment: .leading, spacing: 12) {
+            Text("饮食记录").font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            mealTypeFilter
+            if records.isEmpty {
+                FitEmptyState(icon: "fork.knife", title: "暂无\(selectedMealType?.displayName ?? "饮食")记录",
+                              detail: "点「记录食物」添加一餐，或切换餐次查看。")
+            } else {
+                if let selectedMealType {
+                    Text("全部日期 · \(selectedMealType.displayName)合计 \(summary.totalKcal, specifier: "%.0f") kcal · 蛋白质 \(summary.totalProtein, specifier: "%.0f") g · 脂肪 \(summary.totalFat, specifier: "%.0f") g · 碳水 \(summary.totalCarbs, specifier: "%.0f") g · 纤维 \(summary.totalFiber, specifier: "%.0f") g")
+                        .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
                 }
-                .padding(.vertical, AppleGlassStyle.spacingLG).frame(maxWidth: .infinity)
+                ForEach(records) { record in
+                    MealLogRow(record: record)
+                        .contextMenu {
+                            Button(role: .destructive) { pendingDeleteMeal = record } label: {
+                                Label("删除此记录", systemImage: "trash")
+                            }
+                        }
+                }
             }
         }
     }
 
-    // MARK: - Bottom Disclaimer
     private var bottomDisclaimer: some View {
-        VStack(spacing: AppleGlassStyle.spacingXS) {
-            ComplianceText(text: "【合规隔离红线】饮食数据仅作个人记录，不构成营养建议。如有特殊饮食需求请咨询注册营养师。")
-            ComplianceText(text: "【合规隔离红线】所有饮食数据保存在本地设备，不会被用于广告推荐或健康评估报告。")
-        }
+        ComplianceText(text: "饮食数据仅作个人记录，不构成营养建议。如有特殊饮食需求请咨询注册营养师。记录保存在本机，并随账号同步至服务器，不会用于广告推荐或健康评估报告。")
     }
 
     private func resetFoodFields() {
@@ -935,44 +873,25 @@ struct DietView: View {
 struct MealLogRow: View {
     let record: MealRecordModel
 
+    // 【UI 01｜修正】记录显示日期和热量，营养明细允许换行，避免五列小字超出屏幕。
     var body: some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            HStack {
-                Image(systemName: record.mealType.systemImage)
-                    .foregroundStyle(record.mealType.color)
-                Text(record.foodName)
-                    .font(.body.weight(.medium)).foregroundStyle(AppleGlassStyle.textPrimary)
-                Spacer()
-                Text(record.mealType.displayName)
-                    .font(.caption2.weight(.medium)).foregroundStyle(record.mealType.color)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(record.mealType.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+        VStack(alignment: .leading, spacing: 8) {
+            FitRow {
+                Label(record.foodName, systemImage: record.mealType.systemImage)
+                    .font(.headline)
+            } trailing: {
+                Text("\(record.kcal, specifier: "%.0f") kcal")
+                    .font(.headline.monospacedDigit()).foregroundStyle(AppleGlassStyle.accent)
             }
-            // 营养素标签行
-            HStack(spacing: AppleGlassStyle.spacingMD) {
-                macroTag(label: "蛋白质", value: String(format: "%.0fg", record.proteinGrams), color: .blue)
-                macroTag(label: "脂肪", value: String(format: "%.0fg", record.fatGrams), color: .orange)
-                macroTag(label: "碳水", value: String(format: "%.0fg", record.carbsGrams), color: .green)
-                if let fiber = record.dietaryFiber, fiber > 0 {
-                    macroTag(label: "纤维", value: String(format: "%.0fg", fiber), color: .brown)
-                }
-                macroTag(label: "热量", value: String(format: "%.0f", record.kcal), color: .red)
-            }
-            // 识别来源标记
-            if let source = record.recognitionSource {
-                Text(source == "camera" ? "🤖 AI相机识别" : "")
-                    .font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
+            Text("\(record.mealType.displayName) · \(record.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            Text("蛋白质 \(record.proteinGrams, specifier: "%.0f") g · 脂肪 \(record.fatGrams, specifier: "%.0f") g · 碳水 \(record.carbsGrams, specifier: "%.0f") g · 纤维 \(record.dietaryFiber ?? 0, specifier: "%.0f") g")
+                .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            if record.recognitionSource == "camera" {
+                Label("相机识别", systemImage: "camera").font(.caption)
             }
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-    }
-
-    private func macroTag(label: String, value: String, color: Color) -> some View {
-        HStack(spacing: 2) {
-            Text(label).font(.caption2).foregroundStyle(AppleGlassStyle.textTertiary)
-            Text(value).font(.caption.weight(.medium)).foregroundStyle(color)
-        }
+        .fitCard()
     }
 }
 

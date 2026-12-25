@@ -2,7 +2,7 @@ import SwiftUI
 
 //【合规红线：仅提醒不锁输入】
 //【合规红线：仅健身维度描述，剔除医疗功效】
-//【设计规范：进度条薄玻璃、图标超薄玻璃】
+// 【UI 01｜更新】优先展示可记录的内容，再呈现能量、身体与补剂参考。
 
 /// Tab1 量化补充 — 补剂追踪页面
 /// 四个健身补剂卡片（蛋白粉/肌酸/维生素D3/鱼油）+ 身体量化参考模块
@@ -18,8 +18,10 @@ struct SupplementView: View {
     @State private var vitaminD3Mcg: Double = 0
     @State private var fishOilMg: Double = 0
 
-    // 侧边抽屉状态
-    @State private var showDrawer = false
+    // 【UI 01｜更新】修改饮水总量时先编辑草稿，取消不会覆盖已记录值。
+    @State private var editingWater = false
+    @State private var waterDraft = ""
+    @State private var showNotes = false
 
     // 【保守减脂热量计算逻辑】总热量缺口状态
     @State private var totalDeficitToday: Double = 0
@@ -33,7 +35,7 @@ struct SupplementView: View {
     @State private var waterIntakeTodayL: Double = 0
 
     // 【网络层对接】plan 从本地 MockDataSource 改为异步 SupplementPlanService
-    // 页面加载时自动请求后端 API，不可用时降级到本地计算
+    // 【UI 01｜修正】接口不可用时服务会返回示例方案，在参考区明确区分。
     @State private var plan: SupplementPlanMock = SupplementPlanMock()
 
     // 【网络层对接】补剂摄入持久化 Key
@@ -50,7 +52,7 @@ struct SupplementView: View {
         identityVM.currentIdentity.supplementModuleCount
     }
 
-    // MARK: - 补剂目标值（自动从身体数据计算，可手动覆盖）
+    // MARK: - 补剂目标值（按原有规则计算）
 
     /// 蛋白粉每日目标 (g) — 按体重 1.6g/kg 扣除预估天然食物蛋白后缺口
     private var proteinPowderTarget: Double {
@@ -77,39 +79,40 @@ struct SupplementView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            ScrollView {
-                VStack(spacing: AppleGlassStyle.spacingMD) {
-                    identityBadge
-                    bodySummaryCard
-                    // 【补剂页总缺口红色进度条】独立VStack区域，紧接身体数据摘要下方
-                    calorieDeficitCard
-
-                    // MARK: - 四大补剂追踪卡片（替换原营养素卡片）
-                    //【用户需求整改：四补剂卡片独立追踪蛋白粉/肌酸/VD3/鱼油】
-                    supplementTrackingSection
-
-                    // 【补剂页新增肌酸饮水量进度条】独立VStack区域，紧接补剂追踪下方
-                    waterIntakeCard
-
-                    // MARK: - 补剂量化模块（BMI/TDEE等保留）
-                    supplementModules
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                FitHeading(title: "量化补充") {
+                    FitIconButton(title: "查看补剂说明", icon: "info.circle") { showNotes = true }
                 }
-                .padding(AppleGlassStyle.spacingSM)
-                .padding(.bottom, 60)
+                waterIntakeCard
+                supplementTrackingSection
+                ComplianceText(text: ComplianceText.supplementDisclaimer)
+                calorieDeficitCard
+                DisclosureGroup {
+                    bodySummaryCard.padding(.top, 12)
+                } label: {
+                    Label("身体数据摘要", systemImage: "figure.arms.open").font(.headline)
+                }
+                .fitCard()
+                DisclosureGroup {
+                    if plan.nutritionTargets == nil {
+                        ComplianceText(text: "暂未获取个人方案。下方包含示例数值，不能作为你的个人目标。")
+                    }
+                    supplementModules
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("量化参考", systemImage: "book.closed").font(.headline)
+                        Text("\(identityVM.currentIdentity.rawValue) · \(moduleCount) 项指标")
+                            .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+                    }
+                }
+                .fitCard()
             }
-
-            // 侧边补剂拖拽抽屉入口
-            if showDrawer {
-                supplementDrawer
-            }
+            .fitPage()
         }
         .background(AppleGlassStyle.groupedBackground)
-        .navigationTitle("量化补充")
-        .navigationBarTitleDisplayMode(.large)
-        .safeAreaInset(edge: .bottom) {
-            disclaimerBar
-        }
+        .sheet(isPresented: $editingWater) { waterEditor }
+        .sheet(isPresented: $showNotes) { supplementNotes }
         //【修复数据读取逻辑】每次进入页面从UserDefaults读取最新身体数据，与BodyDataInputView/MineView联动
         //【修复肌酸饮水单次同步BUG｜改动业务：肌酸数据已由全局单例自动管理，无需手动加载】
         .onAppear {
@@ -151,26 +154,10 @@ struct SupplementView: View {
         }
     }
 
-    // MARK: - 身份标签
-
-    private var identityBadge: some View {
-        HStack(spacing: AppleGlassStyle.spacingXS) {
-            Image(systemName: "person.text.rectangle")
-                .font(.caption).foregroundColor(AppleGlassStyle.textSecondary)
-            Text("\(identityVM.currentIdentity.rawValue)\(identityVM.currentIdentity.labelSuffix) · 可见 \(moduleCount) 模块")
-                .font(.caption).foregroundColor(AppleGlassStyle.textSecondary)
-            Spacer()
-        }
-        .padding(.horizontal, AppleGlassStyle.spacingSM)
-        .padding(.vertical, AppleGlassStyle.spacingXS)
-        .background(AppleGlassStyle.ultraThin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-    }
-
     // MARK: - 身体数据摘要
 
     private var bodySummaryCard: some View {
         VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            headerRow(title: "身体数据摘要", icon: "figure.arms.open")
             LazyVGrid(
                 columns: [GridItem(.flexible()), GridItem(.flexible())],
                 spacing: AppleGlassStyle.spacingSM
@@ -178,230 +165,109 @@ struct SupplementView: View {
                 summaryItem("身高", "\(String(format: "%.0f", bodyData.heightCm)) cm")
                 summaryItem("体重", "\(String(format: "%.1f", bodyData.weightKg)) kg")
                 summaryItem("年龄", "\(bodyData.age) 岁")
-                summaryItem("性别", bodyData.sex.rawValue)
-                summaryItem("BMI", String(format: "%.1f", bodyData.bmi))
+                summaryItem("性别", bodyData.sex.displayName)
+                summaryItem("BMI", bodyData.bmi > 0 ? String(format: "%.1f", bodyData.bmi) : "—")
                 summaryItem("腰围", "\(String(format: "%.0f", bodyData.waistCm)) cm")
             }
             Divider().opacity(0.3)
             HStack(spacing: 4) {
                 Image(systemName: "info.circle").font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
-                Text(bodyData.waistToHeightNote).font(.caption).foregroundColor(AppleGlassStyle.textSecondary)
+                Text(bodyData.waistCm > 0 && bodyData.heightCm > 0 ? bodyData.waistToHeightNote : "录入身高和腰围后可查看腰高比").font(.caption).foregroundColor(AppleGlassStyle.textSecondary)
             }
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusLarge))
     }
 
-    // MARK: - 四大补剂追踪卡片区
-
-    //【用户需求整改：四补剂卡片替换原营养素数据栏，蛋白粉/肌酸/VD3/鱼油独立追踪】
+    // 【UI 01｜更新】四种补剂共用同一行布局，步长标注和实际写入共用同一个数值。
+    // 肌酸仍由单例读写，保留跨页饮水目标联动；其余三项沿用原存储。
     private var supplementTrackingSection: some View {
-        VStack(spacing: AppleGlassStyle.spacingSM) {
-            headerRow(title: "补剂摄入追踪", icon: "pills.fill")
-
-            LazyVGrid(
-                columns: [GridItem(.flexible()), GridItem(.flexible())],
-                spacing: AppleGlassStyle.spacingSM
-            ) {
-                // 1. 蛋白粉卡片
-                supplementTrackingCard(
-                    icon: "shippingbox.fill",
-                    title: "蛋白粉",
-                    current: proteinPowderG,
-                    target: proteinPowderTarget,
-                    unit: "g",
-                    color: Color(.systemBlue),
-                    format: "%.0f",
-                    note: "仅统计补剂蛋白粉 · 天然食物蛋白在饮食Tab"
-                )
-
-                // 2. 肌酸卡片
-                supplementTrackingCard(
-                    icon: "bolt.shield.fill",
-                    title: "肌酸",
-                    current: creatineManager.todayCreatineGrams,  // 【修复肌酸饮水单次同步BUG｜改动业务：绑定全局单例，自动刷新】
-                    target: creatineTarget,
-                    unit: "g",
-                    color: Color(.systemOrange),
-                    format: "%.1f",
-                    note: "维持期推荐 5g/日 · 冲击期建议 20g/日"
-                )
-
-                // 3. 维生素D3卡片
-                supplementTrackingCard(
-                    icon: "capsule.fill",
-                    title: "维生素D3",
-                    current: vitaminD3Mcg,
-                    target: vitaminD3Target,
-                    unit: "μg",
-                    color: Color(.systemYellow),
-                    format: "%.0f",
-                    note: "20μg (800 IU)/日 · 骨骼肌状态参考"
-                )
-
-                // 4. 鱼油卡片
-                supplementTrackingCard(
-                    icon: "drop.circle.fill",
-                    title: "鱼油",
-                    current: fishOilMg,
-                    target: fishOilTarget,
-                    unit: "mg",
-                    color: Color(.systemTeal),
-                    format: "%.0f",
-                    note: "核心统计EPA+DHA含量 · 非胶囊总重量"
-                )
+        let count = [proteinPowderG, creatineManager.todayCreatineGrams, vitaminD3Mcg, fishOilMg]
+            .filter { $0 > 0 }.count
+        return VStack(spacing: 12) {
+            FitRow {
+                Text("补剂记录").font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            } trailing: {
+                Text("已记录 \(count) / 4 种").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
             }
+            VStack(spacing: 12) {
+                supplementRow("蛋白粉", icon: "takeoutbag.and.cup.and.straw.fill", color: AppleGlassStyle.ocean,
+                              amount: $proteinPowderG, target: proteinPowderTarget, step: 5, unit: "g")
+                Divider()
+                supplementRow("肌酸", icon: "bolt.fill", color: AppleGlassStyle.amber,
+                              amount: creatineBinding, target: creatineTarget, step: 1, unit: "g")
+                Divider()
+                supplementRow("维生素 D3", icon: "sun.max.fill", color: AppleGlassStyle.iris,
+                              amount: $vitaminD3Mcg, target: vitaminD3Target, step: 5, unit: "μg")
+                Divider()
+                supplementRow("鱼油", icon: "drop.fill", color: AppleGlassStyle.accent,
+                              amount: $fishOilMg, target: fishOilTarget, step: 250, unit: "mg")
+            }
+            .fitCard()
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusLarge))
     }
 
-    /// 单个补剂追踪卡片
-    private func supplementTrackingCard(
-        icon: String, title: String,
-        current: Double, target: Double,
-        unit: String, color: Color, format: String, note: String
-    ) -> some View {
-        let fraction = target > 0 ? min(current / target, 1.0) : 0
-        let isComplete = current >= target && target > 0
+    private var creatineBinding: Binding<Double> {
+        Binding(get: { creatineManager.todayCreatineGrams }, set: { newValue in
+            let delta = newValue - creatineManager.todayCreatineGrams
+            if delta > 0 { creatineManager.incrementCreatine(by: delta) }
+            if delta < 0 { creatineManager.decrementCreatine(by: -delta) }
+        })
+    }
 
-        return VStack(alignment: .leading, spacing: 6) {
-            // 图标 + 标题
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.caption2).foregroundColor(color)
-                Text(title)
-                    .font(.caption).foregroundColor(AppleGlassStyle.textSecondary)
+    private func supplementRow(_ title: String, icon: String, color: Color,
+                               amount: Binding<Double>, target: Double, step: Double, unit: String) -> some View {
+        let current = amount.wrappedValue
+        let increment = "\(Int(step)) \(unit)"
+        let goal = target > 0 ? target.formatted(.number.precision(.fractionLength(0...1))) : "—"
+        return FitRow {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.headline).foregroundStyle(color)
+                    .frame(width: 38, height: 38)
+                    .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 13))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title).font(.body.weight(.semibold))
+                    Text("\(current.formatted()) / \(goal) \(unit)")
+                        .font(.subheadline.monospacedDigit()).foregroundStyle(AppleGlassStyle.textSecondary)
+                    FitMeter(value: current, target: target, color: color)
+                }
+                .frame(minWidth: 94, alignment: .leading)
             }
-
-            // 数值行
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(String(format: format, current))
-                    .font(.title3.weight(.semibold))
-                    .foregroundColor(isComplete ? color : AppleGlassStyle.textPrimary)
-                Text("/ \(String(format: format, target))")
-                    .font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
-                Text(unit)
-                    .font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
-            }
-
-            // 进度条
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(AppleGlassStyle.thin).frame(height: 4)
-                    Capsule()
-                        .fill(isComplete ? color : color.opacity(0.5))
-                        .frame(width: max(geo.size.width * CGFloat(fraction), 3), height: 4)
+            .accessibilityElement(children: .combine)
+        } trailing: {
+            HStack(spacing: 6) {
+                FitStepButton(label: "\(title) 减少 \(increment)", plus: false) {
+                    amount.wrappedValue = max(0, amount.wrappedValue - step)
+                    saveSupplementIntake()
+                }
+                .disabled(current <= 0)
+                FitStepButton(label: "\(title) 增加 \(increment)", plus: true, amount: increment) {
+                    amount.wrappedValue += step
+                    saveSupplementIntake()
                 }
             }
-            .frame(height: 4)
-
-            // 完成度百分比 + 备注
-            HStack {
-                Text("\(String(format: "%.0f", fraction * 100))%")
-                    .font(.caption2).foregroundColor(isComplete ? color : AppleGlassStyle.textTertiary)
-                Spacer()
-            }
-
-            Text(note)
-                .font(.caption2).foregroundColor(AppleGlassStyle.textTertiary).lineLimit(2)
         }
-        .padding(10)
-        .background(AppleGlassStyle.ultraThin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-        .overlay(alignment: .topTrailing) {
-            // 快速录入 ± 按钮
-            HStack(spacing: 2) {
-                Button { decrementSupp(for: title) } label: {
-                    Image(systemName: "minus.circle.fill").font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
+    }
+
+    // 【UI 01｜更新】说明从小字号截断的卡片迁至可滚动面板，首屏保留免责声明。
+    private var supplementNotes: some View {
+        NavigationStack {
+            List {
+                Section("读数方式") {
+                    Text("左侧是已记录的摄入量，右侧是每日参考量。加号旁的数字是单次记录量，可用减号撤回。")
+                    Text("记录肌酸后，补剂和饮食页面会同步调整饮水参考量。")
                 }
-                Button { incrementSupp(for: title) } label: {
-                    Image(systemName: "plus.circle.fill").font(.caption2).foregroundColor(color)
+                Section("记录说明") {
+                    Text("蛋白粉只统计补剂，天然食物中的蛋白质在饮食页记录。")
+                    Text("肌酸按克记录，页面显示维持期参考量。")
+                    Text("维生素 D3 的 20 μg 相当于 800 IU。")
+                    Text("鱼油按 EPA 与 DHA 的合计含量记录，不按胶囊总重量计算。")
                 }
+                ComplianceText(text: ComplianceText.supplementDisclaimer)
             }
-            .padding(4)
+            .navigationTitle("补剂说明")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { showNotes = false } }
         }
-    }
-
-    // MARK: - 补剂快速录入
-
-    private func incrementSupp(for title: String) {
-        switch title {
-        case "蛋白粉":
-            proteinPowderG += 5
-            // 【网络层对接】持久化补剂摄入量
-            saveSupplementIntake()
-        case "肌酸":
-            creatineManager.incrementCreatine(by: 1)  // 【修复肌酸饮水单次同步BUG｜改动业务：调用全局单例方法，自动广播通知饮食页】
-        case "维生素D3":
-            vitaminD3Mcg += 5
-            // 【网络层对接】持久化补剂摄入量
-            saveSupplementIntake()
-        case "鱼油":
-            fishOilMg += 250
-            // 【网络层对接】持久化补剂摄入量
-            saveSupplementIntake()
-        default: break
-        }
-    }
-
-    private func decrementSupp(for title: String) {
-        switch title {
-        case "蛋白粉":
-            proteinPowderG = max(0, proteinPowderG - 5)
-            // 【网络层对接】持久化补剂摄入量
-            saveSupplementIntake()
-        case "肌酸":
-            creatineManager.decrementCreatine(by: 1)  // 【修复肌酸饮水单次同步BUG｜改动业务：调用全局单例方法，自动广播通知饮食页】
-        case "维生素D3":
-            vitaminD3Mcg = max(0, vitaminD3Mcg - 5)
-            // 【网络层对接】持久化补剂摄入量
-            saveSupplementIntake()
-        case "鱼油":
-            fishOilMg = max(0, fishOilMg - 250)
-            // 【网络层对接】持久化补剂摄入量
-            saveSupplementIntake()
-        default: break
-        }
-    }
-
-    // MARK: - 侧边补剂拖拽抽屉
-
-    // 【修复编译报错｜故障根源：抽屉肌酸按钮残留已删除变量creatineG｜改动业务：替换为全局单例方法调用】
-    private var supplementDrawer: some View {
-        VStack(spacing: AppleGlassStyle.spacingSM) {
-            Spacer().frame(height: AppleGlassStyle.spacingLG)
-            Text("快速录入").font(.caption).foregroundColor(AppleGlassStyle.textSecondary)
-            drawerPill(icon: "shippingbox.fill", label: "蛋白粉", color: Color(.systemBlue)) {
-                proteinPowderG += 5
-                saveSupplementIntake()
-            }
-            drawerPill(icon: "bolt.shield.fill", label: "肌酸", color: Color(.systemOrange)) { creatineManager.incrementCreatine(by: 1) }
-            drawerPill(icon: "capsule.fill", label: "VD3", color: Color(.systemYellow)) {
-                vitaminD3Mcg += 5
-                saveSupplementIntake()
-            }
-            drawerPill(icon: "drop.circle.fill", label: "鱼油", color: Color(.systemTeal)) {
-                fishOilMg += 250
-                saveSupplementIntake()
-            }
-            Spacer()
-        }
-        .frame(width: 64)
-        .padding(.vertical, AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.standard)
-        .transition(.move(edge: .trailing))
-    }
-
-    private func drawerPill(icon: String, label: String, color: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: icon).font(.body).foregroundColor(color)
-                    .frame(width: 36, height: 36)
-                    .background(AppleGlassStyle.ultraThin, in: Circle())
-                Text(label).font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
-            }
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - 补剂量化模块区域
@@ -415,7 +281,6 @@ struct SupplementView: View {
     private struct SupplementModule {
         let id: String; let icon: String; let title: String
         let value: String; let unit: String; let note: String?
-        let progressFraction: CGFloat; let hasLiterature: Bool
     }
 
     private func buildModules() -> [SupplementModule] {
@@ -424,85 +289,46 @@ struct SupplementView: View {
         return [
             SupplementModule(id: "bmi", icon: "flame.fill", title: "BMI 筛查区间",
                 value: String(format: "%.1f", p.bmi), unit: "kg/m²",
-                note: "区间：\(bodyData.bmiScreeningZone)", progressFraction: min(p.bmi / 40.0, 1.0), hasLiterature: false),
+                note: plan.nutritionTargets == nil ? "示例数据" : "区间：\(bodyData.bmiScreeningZone)"),
             SupplementModule(id: "tdee", icon: "bolt.fill", title: "TDEE 能量参考",
                 value: String(format: "%.0f", p.tdeeKcal), unit: "kcal/日",
-                note: "活动系数 1.55 × BMR", progressFraction: min(p.tdeeKcal / 4000.0, 1.0), hasLiterature: false),
+                note: "活动系数 1.55 × BMR"),
             SupplementModule(id: "protein", icon: "fish.fill", title: "全天总蛋白目标",
                 value: String(format: "%.1f", p.proteinTargetGrams), unit: "g/日",
-                note: "1.8g/kg·含饮食+补剂",
-                progressFraction: min(p.proteinTargetGrams / 300.0, 1.0), hasLiterature: true),
+                note: "1.8g/kg·含饮食+补剂"),
             SupplementModule(id: "whey", icon: "cup.and.saucer.fill", title: "乳清蛋白参考",
                 value: String(format: "%.1f", p.wheyScoopsReference), unit: "勺/日",
-                note: "30g/勺折算 · 饮食蛋白不足时补充",
-                progressFraction: min(p.wheyScoopsReference / 10.0, 1.0), hasLiterature: true),
+                note: "30g/勺折算 · 饮食蛋白不足时补充"),
             SupplementModule(id: "fishOil", icon: "waveform.path.ecg", title: "鱼油参考",
                 value: String(format: "%.0f", fOil), unit: "mg EPA+DHA/日",
-                note: "循证文献健身安全摄入区间",
-                progressFraction: min(fOil / 2000.0, 1.0), hasLiterature: true),
+                note: "循证文献健身安全摄入区间"),
             SupplementModule(id: "vd3", icon: "sun.max.fill", title: "维生素D3参考",
                 value: "2000", unit: "IU/日",
-                note: "循证运动生理文献参考摄入量",
-                progressFraction: 0.8, hasLiterature: true),
+                note: "循证运动生理文献参考摄入量"),
             SupplementModule(id: "creatine", icon: "bolt.shield.fill", title: "肌酸参考",
                 value: "5", unit: "g/日",
-                note: "单水肌酸维持用量", progressFraction: 0.7, hasLiterature: true),
+                note: "单水肌酸维持用量"),
             SupplementModule(id: "water", icon: "drop.fill", title: "水分参考",
                 value: String(format: "%.2f", p.waterLitersReference), unit: "L/日",
-                note: "33 mL/kg·体重", progressFraction: min(p.waterLitersReference / 5.0, 1.0), hasLiterature: false),
+                note: "33 mL/kg·体重"),
             SupplementModule(id: "bodyFat", icon: "scalemass.fill", title: "体脂率参考",
                 value: String(format: "%.1f", p.bodyFat), unit: "%",
-                note: "U.S. Navy 公式估算", progressFraction: min(p.bodyFat / 40.0, 1.0), hasLiterature: false),
+                note: "U.S. Navy 公式估算"),
         ]
     }
 
+    // 【UI 01｜修正】知识参考项没有用户完成度，用数值与来源说明代替模拟进度。
     private func supplementModuleCard(_ module: SupplementModule) -> some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            headerRow(title: module.title, icon: module.icon)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(module.value).font(.title).fontWeight(.semibold).foregroundColor(AppleGlassStyle.textPrimary)
-                Text(module.unit).font(.callout).foregroundColor(AppleGlassStyle.textSecondary)
-                Spacer()
-                if module.hasLiterature {
-                    Image(systemName: "book.closed.fill").font(.system(size: 12)).foregroundColor(AppleGlassStyle.textTertiary)
-                        .frame(width: 24, height: 24).background(AppleGlassStyle.ultraThin, in: Circle())
-                }
-            }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(AppleGlassStyle.thin).frame(height: 6)
-                    Capsule().fill(AppleGlassStyle.accent.opacity(0.6))
-                        .frame(width: max(geo.size.width * module.progressFraction, 4), height: 6)
-                }
-            }.frame(height: 6)
+        VStack(alignment: .leading, spacing: 5) {
+            Divider().padding(.vertical, 8)
+            Label(module.title, systemImage: module.icon)
+                .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+            Text("\(module.value) \(module.unit)").font(.title3.bold()).monospacedDigit()
             if let note = module.note {
-                Text(note).font(.footnote).foregroundColor(AppleGlassStyle.textTertiary)
+                Text(note).font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
             }
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusLarge))
-    }
-
-    // MARK: - 底部免责
-
-    private var disclaimerBar: some View {
-        HStack(spacing: AppleGlassStyle.spacingXS) {
-            Image(systemName: "exclamationmark.shield").font(.caption2).foregroundColor(AppleGlassStyle.textTertiary)
-            Text(ComplianceText.supplementDisclaimer).font(.caption2).foregroundColor(AppleGlassStyle.textTertiary).lineLimit(3)
-        }
-        .padding(.horizontal, AppleGlassStyle.spacingSM).padding(.vertical, AppleGlassStyle.spacingXS)
-        .frame(maxWidth: .infinity).background(AppleGlassStyle.ultraThin)
-    }
-
-    // MARK: - 通用组件
-
-    private func headerRow(title: String, icon: String) -> some View {
-        HStack(spacing: AppleGlassStyle.spacingXS) {
-            Image(systemName: icon).font(.callout).foregroundColor(AppleGlassStyle.accent)
-                .padding(6).background(AppleGlassStyle.ultraThin, in: RoundedRectangle(cornerRadius: 6))
-            Text(title).font(.headline).foregroundColor(AppleGlassStyle.textPrimary)
-            Spacer()
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func summaryItem(_ label: String, _ value: String) -> some View {
@@ -539,56 +365,36 @@ struct SupplementView: View {
         }
     }
 
-    // MARK: - 【补剂页总缺口红色进度条】UI组件
-
-    /// 【本次修复｜热量缺口健康语义 + 删除手动录入】热量缺口卡片：
-    /// 大数值为「实际净缺口（扣摄入）」，由公式实时计算，不支持手动覆盖
+    // 【UI 01｜修正】警示只在原判断条件成立时标红，说明与计算明细按需展开。
     private var calorieDeficitCard: some View {
-        VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            headerRow(title: "当日建议创造的总热量缺口", icon: "flame.fill")
-
-            VStack(spacing: 6) {
-                // 数值居中展示（纯公式计算结果，不可编辑）
-                VStack(spacing: 2) {
-                    Text(String(format: "%.0f kcal", actualNetDeficitToday))
-                        .font(.title2.weight(.bold))
-                        .foregroundColor(.red)
-                    Text("实际净缺口（扣除当日饮食摄入）")
-                        .font(.system(size: 9))
-                        .foregroundColor(AppleGlassStyle.textTertiary)
-                }
-
-                // 红色填充进度条（基于实际净缺口）
-                GeometryReader { geometry in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.red.opacity(0.1))
-                            .frame(height: 10)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.red)
-                            .frame(width: min(CGFloat(actualNetDeficitToday / 1500) * geometry.size.width, geometry.size.width), height: 10)
-                    }
-                }
-                .frame(height: 10)
-
-                // 【本次修复｜热量缺口健康语义】明细：建议总缺口 vs 当日摄入 → 实际净缺口
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("建议总缺口：基础缺口 \(String(format: "%.0f", NutritionTargetsRepository.load()?.baseDeficit ?? 0)) kcal + 运动消耗 \(String(format: "%.0f", PhysiologyCalcTool.sumTodayTrainingConsume())) kcal")
-                        .font(.system(size: 9))
-                        .foregroundColor(AppleGlassStyle.textTertiary)
-                    Text("已摄入 \(String(format: "%.0f", todayKcalIntake)) kcal · 实际净缺口 \(String(format: "%.0f", actualNetDeficitToday)) kcal")
-                        .font(.system(size: 9))
-                        .foregroundColor(AppleGlassStyle.textTertiary)
+        let warning = PhysiologyCalcTool.isDeficitOverWarningThreshold(actualNetDeficitToday)
+        return DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("建议总缺口 \(totalDeficitToday, specifier: "%.0f") kcal")
+                Text("基础缺口 \(NutritionTargetsRepository.load()?.baseDeficit ?? 0, specifier: "%.0f") kcal · 运动消耗 \(PhysiologyCalcTool.sumTodayTrainingConsume(), specifier: "%.0f") kcal")
+                Text("已摄入 \(todayKcalIntake, specifier: "%.0f") kcal，扣除后为实际净缺口。")
+                if warning {
+                    Button("查看风险提示") { showDeficitWarning = true }.frame(minHeight: 44)
                 }
             }
+            .font(.subheadline).padding(.top, 12)
+        } label: {
+            FitRow {
+                Label("实际净缺口", systemImage: warning ? "exclamationmark.triangle.fill" : "flame")
+                    .font(.headline)
+            } trailing: {
+                Text("\(actualNetDeficitToday, specifier: "%.0f") kcal")
+                    .font(.headline.monospacedDigit())
+            }
+            .foregroundStyle(warning ? Color.red : AppleGlassStyle.textPrimary)
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusLarge))
+        .fitCard()
     }
 
     // MARK: - 【总热量缺口超标循证医学警示弹窗】800大卡警戒线
     private var deficitWarningSheet: some View {
-        VStack(spacing: 0) {
+        // 【UI 01｜修正】紧凑屏幕与大字模式也能滚动读完警示并关闭。
+        ScrollView {
             HStack(spacing: AppleGlassStyle.spacingXS) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(.red)
                 Text("循证医学风险提示").font(.caption2).foregroundColor(.red)
@@ -630,7 +436,7 @@ struct SupplementView: View {
                     showDeficitWarning = false
                 } label: {
                     Text("我知道了").font(.body.weight(.semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(AppleGlassStyle.onAction)
                         .frame(maxWidth: .infinity).padding(.vertical, 10)
                         .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
                 }
@@ -654,54 +460,73 @@ struct SupplementView: View {
         }
     }
 
-    // MARK: - 【补剂页新增肌酸饮水量进度条】UI组件（绑定全局肌酸单例，实时响应数据变更）
-    // 【修复肌酸饮水单次同步BUG｜改动业务：标题/目标全部绑定creatineManager，@Published自动触发重绘】
+    // 【UI 01｜更新】快捷记录一杯水，或修改总量；所有写入仍通过原有共享 key。
     private var waterIntakeCard: some View {
-        let targetL = creatineManager.waterTargetLiters
-        let ratio = targetL > 0 ? min(waterIntakeTodayL / targetL, 1.0) : 0
-        let remaining = max(targetL - waterIntakeTodayL, 0)
-
-        return VStack(alignment: .leading, spacing: AppleGlassStyle.spacingSM) {
-            headerRow(title: creatineManager.waterTitle, icon: "drop.fill")
-
-            VStack(spacing: 6) {
-                Text("已摄入 \(String(format: "%.1f", waterIntakeTodayL))L / 目标 \(String(format: "%.1f", targetL))L")
-                    .font(.title3.weight(.medium))
-                    .foregroundColor(AppleGlassStyle.textPrimary)
-
-                GeometryReader { geometry in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.blue.opacity(0.1))
-                            .frame(height: 10)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.blue)
-                            .frame(width: CGFloat(ratio) * geometry.size.width, height: 10)
-                    }
+        let target = creatineManager.waterTargetLiters
+        return FitRow {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(creatineManager.todayCreatineGrams > 0 ? "饮水 · 肌酸适配" : "饮水记录",
+                      systemImage: "drop")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(AppleGlassStyle.mint)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(waterIntakeTodayL, format: .number.precision(.fractionLength(0...3)))
+                        .font(.system(.largeTitle, design: .rounded).bold())
+                    Text("/ \(target, specifier: "%.1f") L").font(.headline).foregroundStyle(.white.opacity(0.82))
                 }
-                .frame(height: 10)
-
-                HStack {
-                    Text("剩余可饮水: \(String(format: "%.1f", remaining))L")
-                        .font(.system(size: 9))
-                        .foregroundColor(AppleGlassStyle.textTertiary)
-                    Spacer()
-                    HStack(spacing: 4) {
-                        Text("录入饮水(L)").font(.system(size: 9)).foregroundColor(AppleGlassStyle.textTertiary)
-                        TextField("0.0", value: $waterIntakeTodayL, format: .number)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.center)
-                            .font(.system(size: 11, weight: .medium))
-                            .frame(width: 40)
+                .monospacedDigit()
+                HStack(spacing: 12) {
+                    Button {
+                        waterIntakeTodayL += 0.25
+                        saveSupplementIntake()
+                    } label: {
+                        Label("250 mL", systemImage: "plus")
+                            .font(.subheadline.bold()).foregroundStyle(AppleGlassStyle.ink)
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                            .background(AppleGlassStyle.mint, in: Capsule())
                     }
+                    .accessibilityLabel("增加 250 毫升饮水")
+                    Button("修改") {
+                        waterDraft = waterIntakeTodayL.formatted(.number.grouping(.never).precision(.fractionLength(0...3)))
+                        editingWater = true
+                    }
+                    .font(.subheadline.bold()).frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("修改饮水总量")
+                }
+                .buttonStyle(.plain)
+            }
+        } trailing: {
+            FitRing(icon: "drop.fill", value: waterIntakeTodayL, target: target)
+        }
+        .fitHero()
+    }
+
+    private var waterEditor: some View {
+        let amount = try? Double(waterDraft, format: .number, lenient: false)
+        return NavigationStack {
+            Form {
+                Section("已饮水总量（L）") {
+                    TextField("例如 1.25", text: $waterDraft).keyboardType(.decimalPad)
+                    Text(creatineManager.waterDescText).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("修改饮水总量")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { editingWater = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        guard let amount, amount.isFinite, amount >= 0 else { return }
+                        waterIntakeTodayL = amount
+                        saveSupplementIntake()
+                        editingWater = false
+                    }
+                    .disabled(amount.map { !$0.isFinite || $0 < 0 } ?? true)
                 }
             }
         }
-        .padding(AppleGlassStyle.spacingSM)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusLarge))
-        .onChange(of: waterIntakeTodayL) { _ in
-            saveSupplementIntake()
-        }
+        .presentationDetents([.medium, .large])
     }
 
     // MARK: - 【网络层对接】持久化补剂摄入量

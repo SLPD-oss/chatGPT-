@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - MedicineView
 // Drug record management with 3-state filter and add input card.
-// //【合规隔离红线】Drug data is strictly stored locally; no cloud sync, no sharing.
+// 【UI 01｜更新】搜索只在当前列表内执行，原有账号备份与同步不变。
 // //【合规隔离红线】All drug records must include disclaimer about consulting a physician.
 // //【合规隔离红线】No dosage recommendations -- user enters their own from a physician.
 
@@ -14,8 +14,8 @@ struct MedicineView: View {
     @State private var selectedRecordForAction: DrugRecordModel? = nil
     // 【本次更新】「一键删除所有药物」二次确认弹窗控制
     @State private var showClearAllConfirm: Bool = false
-    // 新增：滚动偏移量，控制Header收起动画
-    @State private var scrollOffset: CGFloat = 0
+    @State private var search = ""
+    @State private var pendingDelete: DrugRecordModel?
 
     // 新增数据过滤逻辑，仅渲染药品分类条目，过滤全部补剂类型数据，隔离药品/补剂业务边界
     private var drugOnlyRecords: [DrugRecordModel] {
@@ -25,9 +25,11 @@ struct MedicineView: View {
     }
 
     private var filteredRecords: [DrugRecordModel] {
-        let base = drugOnlyRecords
-        guard let selectedStatus else { return base }
-        return base.filter { $0.status == selectedStatus }
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return drugOnlyRecords.filter { record in
+            (selectedStatus == nil || record.status == selectedStatus)
+                && (query.isEmpty || record.drugName.localizedStandardContains(query))
+        }
     }
 
     // 独立数据分类适配层：判断是否为药品分类（非补剂）
@@ -43,26 +45,60 @@ struct MedicineView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                // 修改：拆分页面Header悬浮区与列表滚动区，实现标题钉顶悬浮效果
-                // Header区域：标题 + 筛选 + 添加按钮，永久固定页面顶部
-                pinnedHeader
-                    // 新增：向上滑动列表时Header轻微收起动画
-                    .offset(y: min(0, scrollOffset * 0.15))
-                    .animation(.easeInOut(duration: 0.2), value: scrollOffset)
-
-                // 仅药品条目列表作为可滚动区域，Header完全脱离滚动流
-                ScrollView {
-                    scrollTrackingContent
+            // 【UI 01｜修正】移除按滚动距离无限上移的固定栏，改为只吸顶筛选行，横屏也能读完列表。
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12, pinnedViews: [.sectionHeaders]) {
+                    FitHeading(title: "用药记录") {
+                        Button { showAddSheet = true } label: {
+                            Label("添加", systemImage: "plus")
+                                .font(.subheadline.bold()).padding(.horizontal, 16).frame(minHeight: 44)
+                                .foregroundStyle(AppleGlassStyle.onAction)
+                                .background(AppleGlassStyle.action, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        if !drugOnlyRecords.isEmpty {
+                            Menu {
+                                Button(role: .destructive) { showClearAllConfirm = true } label: {
+                                    Label("删除全部用药记录", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                                    .background(AppleGlassStyle.background, in: Circle())
+                            }
+                            .accessibilityLabel("管理用药记录")
+                        }
+                    }
+                    if !drugOnlyRecords.isEmpty || !search.isEmpty {
+                        searchBar
+                    }
+                    Section {
+                        recordListView
+                        bottomDisclaimer
+                    } header: {
+                        statusFilters
+                    }
                 }
-                .coordinateSpace(name: "scroll")
-                .onPreferenceChange(ScrollOffsetPreferenceKey.self) { value in
-                    scrollOffset = value
-                }
+                .fitPage()
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(AppleGlassStyle.groupedBackground)
+            .toolbar(.hidden, for: .navigationBar)
+            .alert("删除这条用药记录？", isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ), presenting: pendingDelete) { record in
+                Button("删除", role: .destructive) {
+                    drugManager.deleteRecord(record)
+                    Task { await drugManager.syncToBackend() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { record in
+                Text("将删除「\(record.drugName)」并同步云端，此操作不可撤销。")
+            }
             .sheet(isPresented: $showAddSheet) {
                 AddDrugSheet { newRecord in
+                    selectedStatus = nil
+                    search = ""
                     drugManager.addRecord(newRecord)
                     // 【网络层对接】同步用药记录到后端
                     Task { await drugManager.syncToBackend() }
@@ -118,172 +154,80 @@ struct MedicineView: View {
     // MARK: - 【本次更新】一键删除所有药物处理
     // 清空本地全部用药记录 → 重置筛选到「全部」→ 同步后端（幂等 upsert 会收敛云端重复）
     private func confirmClearAllDrugs() {
+        search = ""
         drugManager.clearAll()
         selectedStatus = nil
         Task { await drugManager.syncToBackend() }
     }
 
-    // MARK: - Pinned Header（新增：固定悬浮Header视图块）
-    // 承载「用药记录」标题、筛选标签、添加药品按钮，永久钉顶
-    // 向上滑动列表时Header支持轻微收起动画，松手回弹恢复
-
-    private var pinnedHeader: some View {
-        VStack(spacing: 0) {
-            // 标题行 + 添加按钮
-            HStack {
-                Text("用药记录")
-                    .font(.title.weight(.semibold))
-                    .foregroundColor(AppleGlassStyle.textPrimary)
-                Spacer()
-                Button {
-                    showAddSheet = true
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(AppleGlassStyle.accent)
+    // 【UI 01｜更新】按药名和状态组合筛选，支持清空搜索；删除全部仍要求二次确认。
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass").foregroundStyle(AppleGlassStyle.textSecondary)
+            TextField("搜索已记录的药品", text: $search)
+                .submitLabel(.search)
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("清除搜索")
             }
-            .padding(.horizontal, AppleGlassStyle.spacingMD)
-            .padding(.top, AppleGlassStyle.spacingSM)
-            .padding(.bottom, AppleGlassStyle.spacingXS)
+        }
+        .padding(.horizontal, 14).frame(minHeight: 50)
+        .background(AppleGlassStyle.background, in: RoundedRectangle(cornerRadius: 16))
+    }
 
-            // 状态筛选分段标签（全部/在用/评估中/已停用）
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                FilterChip(label: "全部", isSelected: selectedStatus == nil) {
-                    selectedStatus = nil
-                }
+    private var statusFilters: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                FilterChip(label: "全部", isSelected: selectedStatus == nil) { selectedStatus = nil }
                 ForEach(DrugStatus.allCases) { status in
                     FilterChip(label: status.rawValue, isSelected: selectedStatus == status) {
                         selectedStatus = status
                     }
                 }
             }
-            .padding(.horizontal, AppleGlassStyle.spacingMD)
-            .padding(.vertical, AppleGlassStyle.spacingSM)
-            .background(AppleGlassStyle.standard)
-
-            // 添加药品记录按钮（调整至Header内，滚动时始终可见）
-            Button {
-                showAddSheet = true
-            } label: {
-                HStack(spacing: AppleGlassStyle.spacingSM) {
-                    Image(systemName: "plus")
-                        .font(.subheadline)
-                        .foregroundStyle(AppleGlassStyle.accent)
-                    Text("添加药品记录")
-                        .font(.subheadline)
-                        .foregroundStyle(AppleGlassStyle.textSecondary)
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(AppleGlassStyle.textTertiary)
-                }
-                .padding(AppleGlassStyle.spacingMD)
-                .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-                .padding(.vertical, AppleGlassStyle.spacingSM)
-            }
-            .buttonStyle(.plain)
         }
+        .padding(.vertical, 4)
         .background(AppleGlassStyle.groupedBackground)
     }
 
-    // MARK: - Scroll Tracking Content（列表区域 + 底部免责 + 滚动偏移检测）
-    private var scrollTrackingContent: some View {
-        VStack(spacing: 0) {
-            // 滚动偏移锚点
-            GeometryReader { geo in
-                Color.clear
-                    .preference(key: ScrollOffsetPreferenceKey.self,
-                                value: geo.frame(in: .named("scroll")).minY)
-            }
-            .frame(height: 0)
-
-            VStack(spacing: 0) {
-                recordListView
-                bottomDisclaimer
-            }
-        }
-    }
-
-    // MARK: - Record List View
+    @ViewBuilder
     private var recordListView: some View {
-        Group {
-            if filteredRecords.isEmpty {
-                emptyState
+        let records = filteredRecords
+        if records.isEmpty {
+            if drugOnlyRecords.isEmpty {
+                FitEmptyState(icon: "cross.case", title: "暂无用药记录", detail: "点「添加」记录医生指导下使用的药品。")
             } else {
-                LazyVStack(spacing: AppleGlassStyle.spacingSM) {
-                    ForEach(filteredRecords) { record in
-                        DrugRecordRow(record: record)
-                            // 新增条目点击识别，唤起药品操作弹窗
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedRecordForAction = record
-                            }
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    drugManager.deleteRecord(record)
-                                    // 【网络层对接】同步用药记录到后端
-                                    Task { await drugManager.syncToBackend() }
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                    }
-
-                    // 【本次更新】一键删除所有药物（红色警示按钮，需二次确认）
-                    Button(role: .destructive) {
-                        showClearAllConfirm = true
-                    } label: {
-                        HStack(spacing: AppleGlassStyle.spacingXS) {
-                            Image(systemName: "trash")
-                                .font(.subheadline)
-                            Text("一键删除所有药物")
-                                .font(.subheadline.weight(.medium))
-                        }
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, AppleGlassStyle.spacingMD)
-                        .background(
-                            Color.red.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, AppleGlassStyle.spacingXS)
+                FitEmptyState(icon: "magnifyingglass", title: "没有匹配的记录", detail: "换个药名，或查看其他状态的记录。")
+                Button("重置筛选") {
+                    search = ""
+                    selectedStatus = nil
                 }
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-                .padding(.top, AppleGlassStyle.spacingSM)
+                .frame(maxWidth: .infinity, minHeight: 44)
+            }
+        } else {
+            Text("共 \(records.count) 条").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+            ForEach(records) { record in
+                Button { selectedRecordForAction = record } label: {
+                    DrugRecordRow(record: record)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("查看详情或修改记录状态")
+                .contextMenu {
+                    Button(role: .destructive) { pendingDelete = record } label: {
+                        Label("删除此记录", systemImage: "trash")
+                    }
+                }
             }
         }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: AppleGlassStyle.spacingMD) {
-            Spacer()
-            Image(systemName: "cross.vial")
-                .font(.system(size: 48))
-                .foregroundStyle(AppleGlassStyle.textTertiary)
-            Text("暂无用药记录")
-                .font(.headline)
-                .foregroundStyle(AppleGlassStyle.textSecondary)
-            Text("记录您在专业指导下使用的药品") // 修改：删除「和补剂」，用药页面仅体现药品业务
-                .font(.subheadline)
-                .foregroundStyle(AppleGlassStyle.textTertiary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, AppleGlassStyle.spacingLG)
-            Spacer()
-        }
-    }
-
-    // MARK: - Bottom Disclaimer
     private var bottomDisclaimer: some View {
-        VStack(spacing: AppleGlassStyle.spacingXS) {
-            ComplianceText(text: "【合规隔离红线】以上药品信息仅作个人记录用途，不构成任何用药建议。请在专业医师指导下使用任何药品。")
-            ComplianceText(text: "【合规隔离红线】用药记录将同步至您绑定的云端服务器用于数据备份，不涉及任何远程医疗或在线诊疗功能。")
+        VStack(spacing: 8) {
+            ComplianceText(text: "药品信息仅作个人记录，不构成用药建议。请在专业医师指导下使用任何药品。")
+            ComplianceText(text: ComplianceText.localOnlyDisclaimer)
         }
-        .padding(.horizontal, AppleGlassStyle.spacingMD)
-        .padding(.vertical, AppleGlassStyle.spacingSM)
     }
 
     // 【网络层对接】从后端 API 加载用药记录
@@ -362,73 +306,49 @@ struct MedicineView: View {
     }
 }
 
-// MARK: - DrugRecordRow
+// 【UI 01｜修正】分类使用中文显示名称，避免直接暴露接口枚举；不修改编码值。
+private extension DrugCategory {
+    var recordLabel: String {
+        switch self {
+        case .typeA: return "A 类"
+        case .typeB: return "B 类"
+        default: return displayName
+        }
+    }
+}
+
 struct DrugRecordRow: View {
     let record: DrugRecordModel
 
-    private var catColor: Color {
-        drugCategoryColor(record.category)
-    }
-
     var body: some View {
-        HStack(spacing: AppleGlassStyle.spacingMD) {
-            Image(systemName: record.category.systemImage)
-                .font(.title3)
-                .foregroundStyle(catColor)
-                .frame(width: 40, height: 40)
-                .background(
-                    catColor.opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall)
-                )
-
-            VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                Text(record.drugName)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(AppleGlassStyle.textPrimary)
-
-                HStack(spacing: AppleGlassStyle.spacingSM) {
-                    categoryBadge
-                    Text("\(record.dosage)\(record.unit)")
-                        .font(.caption)
-                        .foregroundStyle(AppleGlassStyle.textSecondary)
+        FitRow {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(record.drugName, systemImage: record.category.systemImage).font(.headline)
+                Text(record.category.recordLabel).font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+                if !record.dosage.isEmpty || !record.frequency.isEmpty {
+                    Text([record.dosage.isEmpty ? "" : "\(record.dosage) \(record.unit)", record.frequency]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
                 }
-
-                Text(record.frequency)
-                    .font(.caption2)
-                    .foregroundStyle(AppleGlassStyle.textTertiary)
             }
-
-            Spacer()
-
-            statusIndicator
+        } trailing: {
+            HStack {
+                Text(record.status.rawValue)
+                    .font(.footnote.bold()).foregroundStyle(statusColor)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(statusColor.opacity(0.1), in: Capsule())
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
+            }
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-    }
-
-    private var categoryBadge: some View {
-        Text(record.category.displayName)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(catColor)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(catColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-    }
-
-    private var statusIndicator: some View {
-        Text(record.status.rawValue)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(statusColor)
-            .padding(.horizontal, AppleGlassStyle.spacingSM)
-            .padding(.vertical, AppleGlassStyle.spacingXS)
-            .background(statusColor.opacity(0.12), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
+        .fitCard()
+        .contentShape(Rectangle())
     }
 
     private var statusColor: Color {
         switch record.status {
-        case .viewing: return .green
-        case .syncing: return .orange
-        case .stopped: return .gray
+        case .viewing: return AppleGlassStyle.accent
+        case .syncing: return AppleGlassStyle.amber
+        case .stopped: return AppleGlassStyle.textSecondary
         }
     }
 }
@@ -633,7 +553,7 @@ struct AddDrugSheet: View {
                         }
                     )) {
                         ForEach(drugCategoryOptions, id: \.self) { cat in // 修改：仅遍历保留的4个分类选项
-                            Label(cat.displayName, systemImage: cat.systemImage)
+                            Label(cat.recordLabel, systemImage: cat.systemImage)
                                 .tag(cat)
                         }
                     }
@@ -750,123 +670,43 @@ struct MedicationOperationPopover: View {
     let onAction: (MedicationAction) -> Void
     @Environment(\.dismiss) private var dismiss
 
+    // 【UI 01｜修正】原弹窗没有导航容器，详情链接无法跳转。改用独立详情页，状态操作明确只改变记录。
+    @State private var showDetail = false
+
     var body: some View {
-        VStack(spacing: 0) {
-            // 顶部免责声明条
-            HStack(spacing: AppleGlassStyle.spacingXS) {
-                Image(systemName: "info.circle")
-                    .font(.caption2)
-                Text(ComplianceText.alertDisclaimerPrefix)
-                    .font(.caption2)
-                Spacer()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                DrugRecordRow(record: record)
+                if !record.notes.isEmpty { Text(record.notes).font(.body) }
+                Button { showDetail = true } label: {
+                    Label("查看药品详情", systemImage: "doc.text.magnifyingglass")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                Divider()
+                if record.status != .viewing {
+                    Button { onAction(.keepActive) } label: {
+                        Label("标为在用", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(FitPrimaryButtonStyle())
+                }
+                if record.status != .stopped {
+                    Button { onAction(.stop) } label: {
+                        Label("标为已停用", systemImage: "pause.circle")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                }
+                ComplianceText(text: ComplianceText.alertDisclaimerPrefix)
+                Button("关闭") { dismiss() }.frame(maxWidth: .infinity, minHeight: 44)
             }
-            .foregroundColor(AppleGlassStyle.textTertiary)
-            .padding(.horizontal, AppleGlassStyle.spacingSM)
-            .padding(.vertical, AppleGlassStyle.spacingXS)
-            .background(AppleGlassStyle.ultraThin)
-
-            // 主体内容卡片
-            VStack(spacing: AppleGlassStyle.spacingSM) {
-                // 药品名称 + 分类标签
-                HStack(spacing: AppleGlassStyle.spacingSM) {
-                    Image(systemName: record.category.systemImage)
-                        .font(.title2)
-                        .foregroundStyle(drugCategoryColor(record.category))
-                        .frame(width: 44, height: 44)
-                        .background(drugCategoryColor(record.category).opacity(0.12), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(record.drugName)
-                            .font(.title3.weight(.semibold))
-                            .foregroundColor(AppleGlassStyle.textPrimary)
-                        Text(record.category.displayName)
-                            .font(.caption)
-                            .foregroundColor(drugCategoryColor(record.category))
-                    }
-                    Spacer()
-                    // 状态标签
-                    Text(record.status.rawValue)
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(statusColor)
-                        .padding(.horizontal, AppleGlassStyle.spacingSM)
-                        .padding(.vertical, AppleGlassStyle.spacingXS)
-                        .background(statusColor.opacity(0.12), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-                }
-
-                Divider().opacity(0.3)
-
-                // 药品基础信息
-                DrugDetailInfoRow(icon: "pills.fill", label: "剂量", value: "\(record.dosage) \(record.unit)")
-                DrugDetailInfoRow(icon: "clock.fill", label: "频率", value: record.frequency.isEmpty ? "未设置" : record.frequency)
-                if !record.notes.isEmpty {
-                    DrugDetailInfoRow(icon: "note.text", label: "备注", value: record.notes)
-                }
-
-                Divider().opacity(0.3)
-
-                // 操作按钮区
-                VStack(spacing: AppleGlassStyle.spacingSM) {
-                    // 查看详情 → 跳转药品详情页
-                    NavigationLink {
-                        MedicationDetailView(record: record)
-                    } label: {
-                        HStack {
-                            Image(systemName: "doc.text.magnifyingglass")
-                            Text("查看药品详情")
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption)
-                        }
-                        .font(.body.weight(.medium))
-                        .foregroundColor(AppleGlassStyle.textPrimary)
-                        .padding(.vertical, 10)
-                    }
-
-                    // 停用药品
-                    Button {
-                        onAction(.stop)
-                        dismiss()
-                    } label: {
-                        Label("停用药品", systemImage: "xmark.circle.fill")
-                            .font(.body.weight(.medium))
-                            .foregroundColor(.red)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                    }
-
-                    // 维持在用药状态
-                    Button {
-                        onAction(.keepActive)
-                        dismiss()
-                    } label: {
-                        Label("维持在用药状态", systemImage: "checkmark.circle.fill")
-                            .font(.body.weight(.medium))
-                            .foregroundColor(AppleGlassStyle.accent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                    }
-                }
-            }
-            .padding(AppleGlassStyle.spacingSM)
-            .background(AppleGlassStyle.standard)
-            .clipShape(RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+            .fitPage()
         }
-        .padding(.horizontal, AppleGlassStyle.spacingMD)
-        .padding(.vertical, AppleGlassStyle.spacingMD)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppleGlassStyle.groupedBackground)
         .presentationDetents([.medium, .large])
-    }
-
-    private var statusColor: Color {
-        switch record.status {
-        case .viewing: return .green
-        case .syncing: return .orange
-        case .stopped: return .gray
-        }
+        .presentationDragIndicator(.visible)
+        .sheet(isPresented: $showDetail) { MedicationDetailView(record: record) }
     }
 }
-
-// MARK: - 新增：药品详情信息行
 
 struct DrugDetailInfoRow: View {
     let icon: String
@@ -898,7 +738,8 @@ struct MedicationDetailView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            // 【UI 01｜修正】药品详情允许滚动，较长的备注和免责声明不再互相挤压。
+            ScrollView {
                 // 药品摘要卡片
                 VStack(spacing: AppleGlassStyle.spacingSM) {
                     HStack(spacing: AppleGlassStyle.spacingSM) {
@@ -913,7 +754,7 @@ struct MedicationDetailView: View {
                                 .font(.title2.weight(.bold))
                                 .foregroundColor(AppleGlassStyle.textPrimary)
                             HStack(spacing: 8) {
-                                Text(record.category.displayName)
+                                Text(record.category.recordLabel)
                                     .font(.caption)
                                     .foregroundColor(drugCategoryColor(record.category))
                                 Text(record.status.rawValue)
@@ -939,8 +780,6 @@ struct MedicationDetailView: View {
                     }
                 }
                 .padding(.horizontal, AppleGlassStyle.spacingSM)
-
-                Spacer()
 
                 // 合规免责
                 VStack(spacing: AppleGlassStyle.spacingXS) {
@@ -975,14 +814,6 @@ struct MedicationDetailView: View {
 }
 
 // MARK: - Preview
-
-// 新增：滚动偏移量追踪PreferenceKey，用于Header收起动画
-struct ScrollOffsetPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
 
 #Preview {
     MedicineView()

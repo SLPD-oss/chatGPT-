@@ -64,7 +64,7 @@ struct MotivationGuideView: View {
 
             // 大号语录正文
             Text(quotes[index])
-                .font(.system(size: 32, weight: .medium, design: .default))
+                .font(.largeTitle.bold())
                 .foregroundColor(AppleGlassStyle.textPrimary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, AppleGlassStyle.spacingLG)
@@ -135,7 +135,8 @@ struct MotivationGuideView: View {
                         .fontWeight(.semibold)
                 }
                 .font(.headline)
-                .foregroundColor(.white)
+                // 【UI 01｜修正】深色模式使用深色前景，保持薄荷色按钮上的文字对比。
+                .foregroundColor(AppleGlassStyle.onAction)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, AppleGlassStyle.spacingMD)
                 .background(
@@ -146,11 +147,6 @@ struct MotivationGuideView: View {
             .padding(.horizontal, AppleGlassStyle.spacingLG)
             .padding(.bottom, AppleGlassStyle.spacingLG)
 
-            // 远期云端兼容注释
-            Text("后期可替换为云端接口拉取个性化欢迎页内容")
-                .font(.caption2)
-                .foregroundColor(AppleGlassStyle.textTertiary)
-                .padding(.bottom, AppleGlassStyle.spacingSM)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

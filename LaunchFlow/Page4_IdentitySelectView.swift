@@ -53,56 +53,26 @@ struct Page4_IdentitySelectView: View {
     // MARK: - Body
 
     var body: some View {
-        VStack(spacing: AppleGlassStyle.spacingLG) {
-
-            // MARK: Header
-
-            VStack(spacing: AppleGlassStyle.spacingSM) {
-                Text("选择您的身份")
-                    .font(.title.weight(.bold))
-                    .foregroundStyle(AppleGlassStyle.textPrimary)
-
-                Text("以便为您提供更精准的训练建议与内容")
-                    .font(.subheadline)
-                    .foregroundStyle(AppleGlassStyle.textSecondary)
-            }
-            .padding(.top, AppleGlassStyle.spacingLG)
-
-            Spacer()
-
-            // MARK: Identity Selection Cards
-
-            VStack(spacing: AppleGlassStyle.spacingMD) {
+        // 【UI 01｜更新】身份选项支持滚动和动态字号；选中态同时显示边框和勾选。
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                FitWordmark().foregroundStyle(AppleGlassStyle.accent)
+                Text("选择你的身份").font(.largeTitle.bold())
+                Text("选择适合你的记录方式，调整补剂参考项的数量。")
+                    .font(.body).foregroundStyle(AppleGlassStyle.textSecondary)
                 ForEach(IdentityOption.allCases) { option in
                     identityCard(option)
                 }
+                Button("确认选择") {
+                    GlobalViewManager.shared.currentIdentity = selectedIdentity.toGlobalIdentity
+                    onContinue()
+                }
+                .buttonStyle(FitPrimaryButtonStyle())
             }
-            .padding(.horizontal, AppleGlassStyle.spacingLG)
-
-            Spacer()
-
-            // MARK: Confirm Button
-
-            Button {
-                GlobalViewManager.shared.currentIdentity = selectedIdentity.toGlobalIdentity
-                onContinue()
-            } label: {
-                Text("确认选择")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, AppleGlassStyle.spacingMD)
-                    .background(
-                        RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                            .fill(AppleGlassStyle.accent)
-                    )
-            }
-            .padding(.horizontal, AppleGlassStyle.spacingLG)
-            .padding(.bottom, AppleGlassStyle.spacingLG)
+            .fitPage()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppleGlassStyle.groupedBackground)
-        .navigationBarBackButtonHidden()
+        .toolbar(.hidden, for: .navigationBar)
     }
 
     // MARK: - View Components
@@ -120,7 +90,7 @@ struct Page4_IdentitySelectView: View {
                 // Icon
                 Image(systemName: option.iconName)
                     .font(.title3)
-                    .foregroundStyle(isSelected ? .white : AppleGlassStyle.accent)
+                    .foregroundStyle(isSelected ? AppleGlassStyle.onAction : AppleGlassStyle.accent)
                     .frame(width: 44, height: 44)
                     .background(
                         Circle()
@@ -131,7 +101,7 @@ struct Page4_IdentitySelectView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(option.title)
                         .font(.body.weight(.medium))
-                        .foregroundStyle(isSelected ? AppleGlassStyle.textPrimary : AppleGlassStyle.textPrimary)
+                        .foregroundStyle(AppleGlassStyle.textPrimary)
                     Text(option.subtitle)
                         .font(.caption)
                         .foregroundStyle(AppleGlassStyle.textTertiary)
@@ -140,14 +110,14 @@ struct Page4_IdentitySelectView: View {
                 Spacer()
 
                 // Radio indicator
-                Image(systemName: isSelected ? "record.circle.fill" : "circle")
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(isSelected ? AppleGlassStyle.accent : AppleGlassStyle.textTertiary)
             }
             .padding(AppleGlassStyle.spacingMD)
             .background(
                 RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                    .fill(.thinMaterial)
+                    .fill(AppleGlassStyle.background)
                     .overlay(
                         RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
                             .stroke(isSelected ? AppleGlassStyle.accent : Color.clear, lineWidth: 1.5)
@@ -155,6 +125,7 @@ struct Page4_IdentitySelectView: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

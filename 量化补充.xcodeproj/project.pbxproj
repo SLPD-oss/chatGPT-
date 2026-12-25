@@ -27,6 +27,7 @@
 		69E847FC5B37CACC4DE06FF8 /* Page1b_AppleAgreementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E4618DE9FD4F8114D920ED1 /* Page1b_AppleAgreementView.swift */; };
 		6AB0F17BA50B10313310E714 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 794B9B453040F188A296830A /* RootView.swift */; };
 		7A85A84A996D2A62CEA4801F /* AppleGlassStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CE3FDAC40C3B92FC9D06E37 /* AppleGlassStyle.swift */; };
+		E8B305D4E24742ECBAF4D6A8 /* FitComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 676E2B2991D54C43A840CF88 /* FitComponents.swift */; };
 		7EC49404D52DBABD719A29F1 /* Page5_OnceAlertView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 528A669D91E3C6969993E98D /* Page5_OnceAlertView.swift */; };
 		7FA0A4487F28480AD11859D7 /* Page4_IdentitySelectView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3963AA601448E6C505AA178 /* Page4_IdentitySelectView.swift */; };
 		82E1F32907E0FB184562E271 /* TrainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A4C8FBEAAFA8DF0D05EF1FE /* TrainView.swift */; };
@@ -72,6 +73,7 @@
 		3ADDB564FF3815BC33E07FAB /* GlobalCreatineManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalCreatineManager.swift; sourceTree = "<group>"; };
 		475979A24020C093369F85EF /* NutritionTargetsRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NutritionTargetsRepository.swift; sourceTree = "<group>"; };
 		4CE3FDAC40C3B92FC9D06E37 /* AppleGlassStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleGlassStyle.swift; sourceTree = "<group>"; };
+		676E2B2991D54C43A840CF88 /* FitComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FitComponents.swift; sourceTree = "<group>"; };
 		4D17285A819DD0C5124C08FC /* 量化补充.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "量化补充.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		528A669D91E3C6969993E98D /* Page5_OnceAlertView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Page5_OnceAlertView.swift; sourceTree = "<group>"; };
 		531E0CDE2DCBC071EFA19F1C /* MineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MineView.swift; sourceTree = "<group>"; };
@@ -201,6 +203,7 @@
 			isa = PBXGroup;
 			children = (
 				4CE3FDAC40C3B92FC9D06E37 /* AppleGlassStyle.swift */,
+				676E2B2991D54C43A840CF88 /* FitComponents.swift */,
 				7EA502904196DC80C653DB11 /* ComplianceText.swift */,
 				CEE2E3438D746A8AACD28F93 /* CommonAlert.swift */,
 				ADA83A403537AAD9E942CFDB /* GlobalViewManager.swift */,
@@ -334,6 +337,7 @@
 				DF1B45EC53810BF87F9B6051 /* ConfettiAnimationView.swift in Sources */,
 				0630D3BF6FD979E6E9A2317D /* BodyDataInputView.swift in Sources */,
 				7A85A84A996D2A62CEA4801F /* AppleGlassStyle.swift in Sources */,
+				E8B305D4E24742ECBAF4D6A8 /* FitComponents.swift in Sources */,
 				D375A16C679A723AFADD3C95 /* ComplianceText.swift in Sources */,
 				15C23064D54FF8B7FE832563 /* CommonAlert.swift in Sources */,
 				93FD772629877B84C7073029 /* GlobalViewManager.swift in Sources */,

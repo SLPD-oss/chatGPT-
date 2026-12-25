@@ -36,6 +36,7 @@ struct BodyDataInputView: View {
         heightCm > 0 && weightKg > 0 && age > 0 && age <= 120
     }
 
+    // 【UI 01｜更新】新用户身体表单共用面板和确认按钮，滑动时允许收起数字键盘。
     var body: some View {
         ScrollView {
             VStack(spacing: AppleGlassStyle.spacingMD) {
@@ -56,8 +57,9 @@ struct BodyDataInputView: View {
                 // 确认按钮
                 confirmButton
             }
-            .padding(AppleGlassStyle.spacingMD)
+            .fitPage()
         }
+        .scrollDismissesKeyboard(.interactively)
         .background(AppleGlassStyle.groupedBackground)
         .onChange(of: heightCm) { _, _ in recalculate() }
         .onChange(of: weightKg) { _, _ in recalculate() }
@@ -129,8 +131,7 @@ struct BodyDataInputView: View {
             // 体重
             numberFieldRow(icon: "scalemass", label: "体重 (kg)", value: $weightKg, suffix: "kg", color: .green)
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+        .fitCard()
     }
 
     // MARK: - 选填字段
@@ -146,8 +147,7 @@ struct BodyDataInputView: View {
                 .font(.caption2)
                 .foregroundColor(AppleGlassStyle.textTertiary)
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+        .fitCard()
     }
 
     // MARK: - 体脂率计算结果区
@@ -181,7 +181,7 @@ struct BodyDataInputView: View {
                 } label: {
                     Label("一键导入体脂", systemImage: "square.and.arrow.down.fill")
                         .font(.subheadline.weight(.medium))
-                        .foregroundColor(.white)
+                        .foregroundColor(AppleGlassStyle.onAction)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AppleGlassStyle.spacingSM)
                         .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
@@ -201,8 +201,7 @@ struct BodyDataInputView: View {
                 }
             }
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+        .fitCard()
     }
 
     // MARK: - 确认按钮
@@ -211,19 +210,10 @@ struct BodyDataInputView: View {
             // 写入身体数据 + 生成营养目标 → 跳转欢迎页
             saveAllDataAndProceed()
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                Text("确认，继续")
-                    .fontWeight(.semibold)
-            }
-            .font(.headline)
-            .foregroundColor(.white)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, AppleGlassStyle.spacingMD)
-            .background(requiredFieldsFilled ? AppleGlassStyle.accent : Color.gray, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+            Label("确认并继续", systemImage: "checkmark.circle.fill")
         }
+        .buttonStyle(FitPrimaryButtonStyle())
         .disabled(!requiredFieldsFilled)
-        .opacity(requiredFieldsFilled ? 1.0 : 0.5)
         .padding(.bottom, AppleGlassStyle.spacingLG)
     }
 
@@ -273,7 +263,7 @@ struct BodyDataInputView: View {
                         showCustomFatSheet = false
                     } label: {
                         Text("确认修改").font(.body.weight(.semibold))
-                            .foregroundColor(.white)
+                            .foregroundColor(AppleGlassStyle.onAction)
                             .frame(maxWidth: .infinity).padding(.vertical, 10)
                             .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
                     }

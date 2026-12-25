@@ -33,8 +33,12 @@ struct CalendarTrainingView: View {
                 // 星期标题行
                 weekdayHeader
                 // 日期网格
-                dateGrid
-                Spacer()
+                // 【UI 01｜修正】小屏和横屏可滚动到月末。概览显示记录数，具体动作保留在详情页。
+                ScrollView {
+                    dateGrid
+                    Text("点有记录的日期，查看当天的训练详情。")
+                        .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary).padding()
+                }
             }
             .background(AppleGlassStyle.groupedBackground)
             .navigationTitle("训练日历")
@@ -59,8 +63,9 @@ struct CalendarTrainingView: View {
                 Image(systemName: "chevron.left")
                     .font(.body.weight(.medium))
                     .foregroundColor(AppleGlassStyle.accent)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 44, height: 44)
             }
+            .accessibilityLabel("上个月")
 
             Spacer()
             Text(monthYearString)
@@ -74,8 +79,9 @@ struct CalendarTrainingView: View {
                 Image(systemName: "chevron.right")
                     .font(.body.weight(.medium))
                     .foregroundColor(AppleGlassStyle.accent)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 44, height: 44)
             }
+            .accessibilityLabel("下个月")
         }
         .padding(.horizontal, AppleGlassStyle.spacingSM)
         .padding(.vertical, AppleGlassStyle.spacingSM)
@@ -99,11 +105,14 @@ struct CalendarTrainingView: View {
     // MARK: - 日期网格
     private var dateGrid: some View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
+        // 【UI 01｜修正】一屏只分组一次，不再为每个日期重复遍历所有记录。
+        let days = daysInMonth
+        let grouped = recordsByDate
         return LazyVGrid(columns: columns, spacing: 4) {
-            ForEach(daysInMonth.indices, id: \.self) { idx in
-                if let date = daysInMonth[idx] {
+            ForEach(days.indices, id: \.self) { idx in
+                if let date = days[idx] {
                     let key = dateKey(date)
-                    let dayRecords = recordsByDate[key] ?? []
+                    let dayRecords = grouped[key] ?? []
                     dateCell(date: date, records: dayRecords)
                 } else {
                     Color.clear.frame(height: 72)
@@ -119,77 +128,29 @@ struct CalendarTrainingView: View {
         let isToday = calendar.isDateInToday(date)
         let hasRecords = !records.isEmpty
 
-        return VStack(spacing: 2) {
-            // 日期数字
-            Text("\(dayNum)")
-                .font(.caption.weight(isToday ? .bold : .regular))
-                .foregroundColor(isToday ? .white : AppleGlassStyle.textPrimary)
-                .frame(width: 22, height: 22)
-                .background(
-                    isToday ? AppleGlassStyle.accent : Color.clear,
-                    in: Circle()
-                )
-
-            // 训练汇总小字（最多2行）
-            if hasRecords {
-                VStack(spacing: 1) {
-                    ForEach(summaryLines(for: records, maxLines: 2), id: \.self) { line in
-                        Text(line)
-                            .font(.system(size: 7))
-                            .foregroundColor(AppleGlassStyle.accent)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                    }
-                }
-            }
-        }
-        .frame(height: 64)
-        .background(
-            hasRecords ? AppleGlassStyle.accent.opacity(0.06) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 4)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            // 【本次修复】修复"点击日期后弹窗空白"问题：
-            // 原实现先给 selectedDateRecords 赋值再置 showDayDetail=true，两者间存在数据时序竞态，
-            // SwiftUI 可能在 selectedDateRecords 尚未被捕获时就开始渲染 sheet，读到空数组 → 空白页。
-            // 现在改为：点击时直接把本日记录作为参数传入 detailContent 构建视图，数据流显式无竞态。
-            guard hasRecords else { return }
-            // 记录当前点击日期（用于弹窗标题展示）
+        return Button {
             selectedDateTitleText = dateKey(date)
-            // 记录当日训练记录条数（用于弹窗标题展示"共N条"）
             selectedDateRecordCount = records.count
-            // 直接用本地变量 records 构建弹窗内容，不依赖 @State 的异步捕获
             detailContent = dayDetailContent(records: records)
             showDayDetail = true
-        }
-    }
-
-    // MARK: - 训练汇总文字行生成
-    private func summaryLines(for records: [TrainingRecordModel], maxLines: Int) -> [String] {
-        var lines: [String] = []
-        for record in records.prefix(maxLines) {
-            if record.trainingType == .strength {
-                let muscles = record.muscleGroups.map { $0.displayName }.joined(separator: "/")
-                var line = "力量｜\(muscles)"
-                if let subs = record.targetSubMuscleGroups, !subs.isEmpty {
-                    line += "(\(subs.prefix(2).joined(separator: "/")))"
-                }
-                lines.append(line)
-            } else {
-                let subStr: String
-                if let hiitCount = record.hiitGroupCount, hiitCount > 0 {
-                    subStr = "HIIT"
-                } else {
-                    subStr = "匀速"
-                }
-                lines.append("有氧｜\(subStr)\(record.exerciseName)")
+        } label: {
+            VStack(spacing: 5) {
+                Text("\(dayNum)").font(.body.weight(isToday ? .bold : .medium))
+                    .foregroundStyle(isToday ? AppleGlassStyle.onAction : AppleGlassStyle.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(isToday ? AppleGlassStyle.action : Color.clear, in: Circle())
+                Text(hasRecords ? "\(records.count) 条" : " ")
+                    .font(.caption.weight(.semibold)).foregroundStyle(AppleGlassStyle.accent)
+                    .lineLimit(1).minimumScaleFactor(0.8)
             }
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+            .frame(maxWidth: .infinity, minHeight: 68)
+            .background(hasRecords ? AppleGlassStyle.background : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
         }
-        if records.count > maxLines {
-            lines.append("...共\(records.count)条记录")
-        }
-        return lines
+        .buttonStyle(.plain)
+        .disabled(!hasRecords)
+        .accessibilityLabel("\(dayNum) 日，\(records.count) 条训练记录")
     }
 
     // MARK: - 日期详情弹窗（展示当日全部训练安排）
@@ -234,7 +195,7 @@ struct CalendarTrainingView: View {
                 Divider().padding(.horizontal, -AppleGlassStyle.spacingSM)
                 Button { showDayDetail = false } label: {
                     Text("关闭").font(.body.weight(.medium))
-                        .foregroundColor(.white).frame(maxWidth: .infinity)
+                        .foregroundColor(AppleGlassStyle.onAction).frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
                 }
@@ -317,7 +278,7 @@ struct CalendarTrainingView: View {
                 }
                 // 匀速有氧：跑步机时速/坡度
                 if let speed = record.treadmillSpeed {
-                    detailRow(icon: "speedometer", label: "时速", value: String(format: "%.0f km/h", speed))
+                    detailRow(icon: "speedometer", label: "时速", value: String(format: "%.1f km/h", speed))
                 }
                 if let slope = record.treadmillSlope {
                     detailRow(icon: "arrow.up.forward", label: "坡度", value: String(format: "%.0f %%", slope))

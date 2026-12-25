@@ -57,62 +57,35 @@ struct Page5_OnceAlertView: View {
     // MARK: - Body
 
     var body: some View {
-        ZStack {
-            // 全屏模糊背景
-            AppleGlassStyle.groupedBackground
-                .ignoresSafeArea()
-
-            // MARK: thickMaterial Card
-
-            VStack(spacing: AppleGlassStyle.spacingLG) {
-
-                Spacer()
-
-                // Quote Content
-                VStack(spacing: AppleGlassStyle.spacingLG) {
+        // 【UI 01｜更新】保留四次轻点流程，以按钮提供 VoiceOver 操作，大字允许滚动。
+        ScrollView {
+            Button(action: handleTap) {
+                VStack(alignment: .leading, spacing: 26) {
+                    FitWordmark().foregroundStyle(AppleGlassStyle.mint)
                     Text(quotes[safe: quoteIndex] ?? quotes[0])
-                        .font(.title3.weight(.medium))
-                        .foregroundStyle(AppleGlassStyle.textPrimary)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(6)
-                        .padding(.horizontal, AppleGlassStyle.spacingLG)
-                        .animation(.easeInOut(duration: 0.35), value: quoteIndex)
-
-                    // Dot Progress Indicator
-                    HStack(spacing: AppleGlassStyle.spacingSM) {
-                        ForEach(0..<4, id: \.self) { i in
-                            Circle()
-                                .fill(i <= quoteIndex ? AppleGlassStyle.accent : AppleGlassStyle.textTertiary.opacity(0.3))
-                                .frame(width: 8, height: 8)
-                                .scaleEffect(i == quoteIndex ? 1.3 : 1.0)
-                                .animation(.spring(response: 0.3, dampingFraction: 0.6), value: quoteIndex)
+                        .font(.title.bold()).lineSpacing(6)
+                        .multilineTextAlignment(.leading)
+                        .padding(.vertical, 28)
+                    HStack(spacing: 6) {
+                        ForEach(quotes.indices, id: \.self) { i in
+                            Capsule().fill(i <= quoteIndex ? AppleGlassStyle.mint : Color.white.opacity(0.25))
+                                .frame(height: 5)
                         }
                     }
+                    Label(quoteIndex < 3 ? "轻点继续" : "完成", systemImage: "arrow.right")
+                        .font(.headline).frame(minHeight: 44)
                 }
-
-                Spacer()
-
-                // Tap prompt
-                Text(quoteIndex < 3 ? "轻点屏幕继续阅读" : "轻点屏幕完成")
-                    .font(.caption)
-                    .foregroundStyle(AppleGlassStyle.textTertiary)
-
-                Spacer()
+                .fitHero()
+                .padding(.vertical, 40)
+                .frame(minHeight: 460)
+                .contentShape(Rectangle())
             }
-            .padding(AppleGlassStyle.spacingLG)
-            .frame(maxWidth: .infinity)
-            .frame(maxHeight: 400)
-            .background(
-                RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                    .fill(.thickMaterial)
-            )
-            .padding(.horizontal, AppleGlassStyle.spacingLG)
+            .buttonStyle(.plain)
+            .accessibilityValue("第 \(quoteIndex + 1) 条，共 \(quotes.count) 条")
+            .padding(.horizontal, 18)
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            handleTap()
-        }
-        .navigationBarBackButtonHidden()
+        .background(AppleGlassStyle.groupedBackground)
+        .toolbar(.hidden, for: .navigationBar)
     }
 
     // MARK: - Tap Handler

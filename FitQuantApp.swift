@@ -14,6 +14,8 @@ struct FitQuantApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                // 【UI 01｜更新】登录、协议页、表单与主标签共用交互强调色。
+                .tint(AppleGlassStyle.accent)
                 .environmentObject(globalVM)
                 .environmentObject(creatineManager)  // 全局肌酸环境对象注入
                 // 【本次更新｜深色模式】按开关强制全 App 深浅色：开=深色，关=浅色（初始浅色）

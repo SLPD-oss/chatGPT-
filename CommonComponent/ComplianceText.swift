@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - ComplianceText (View)
 // A dedicated view that renders legal/compliance disclaimers
-// with ultraThin glass background and subdued styling.
+// 【UI 01｜修正】去掉界面中暴露的开发标签，保留每条告知正文，支持多行和动态字号。
 // Used throughout the app to meet regulatory annotation requirements.
 
 struct ComplianceText: View {
@@ -10,20 +10,20 @@ struct ComplianceText: View {
     var showIcon: Bool = true
 
     var body: some View {
-        HStack(alignment: .top, spacing: AppleGlassStyle.spacingSM) {
+        HStack(alignment: .top, spacing: 8) {
             if showIcon {
                 Image(systemName: "info.circle.fill")
                     .font(.caption)
                     .foregroundStyle(AppleGlassStyle.textTertiary)
             }
-            Text(text)
-                .font(.caption2)
+            Text(text.replacingOccurrences(of: "【合规隔离红线】", with: "")
+                .replacingOccurrences(of: "【合规红线】", with: ""))
+                .font(.footnote)
                 .foregroundStyle(AppleGlassStyle.textTertiary)
                 .multilineTextAlignment(.leading)
         }
-        .padding(AppleGlassStyle.spacingSM)
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppleGlassStyle.ultraThin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
     }
 }
 

@@ -148,6 +148,7 @@ enum SleepRecoveryMockScenario: String, CaseIterable, Identifiable {
 
 // MARK: - 主视图：睡眠恢复监测 + 智能训练适配
 struct SleepRecoveryView: View {
+    @Environment(\.dismiss) private var dismiss
     // 数据源场景：默认「实时数据」从后端拉取；其余为概念演示覆盖场景
     @State private var selectedScenario: SleepRecoveryMockScenario = .auto
     // 【后端接入】从后端拉取的最新一夜睡眠数据（网络失败时回退本地缓存）
@@ -161,7 +162,8 @@ struct SleepRecoveryView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: AppleGlassStyle.spacingMD) {
-                    // 无数据 / 未授权：优雅降级空状态（无报错、无崩溃）
+                    // 【UI 01｜更新】先展示数据来源，查看模拟场景时始终明确为演示。
+                    scenarioPicker
                     if currentData == nil {
                         noDataPlaceholder
                     } else {
@@ -171,14 +173,14 @@ struct SleepRecoveryView: View {
                         heartVitalCard           // 晨起静息心率 + 夜间平均 HRV 卡
                         suggestionButton         // 智能建议入口按钮
                     }
-                    scenarioPicker              // 数据源场景切换（实时数据 + 概念演示覆盖）
                     fixedDisclaimerSection      // 常驻免责声明模块（固定五条文案，一字不变）
                 }
-                .padding(AppleGlassStyle.spacingMD)
+                .fitPage()
             }
             .background(AppleGlassStyle.groupedBackground)
             .navigationTitle("睡眠恢复")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("关闭") { dismiss() } }
             // 【后端接入】进入页面时拉取最新一夜睡眠数据
             .task {
                 await loadFromAPI()
@@ -218,37 +220,15 @@ struct SleepRecoveryView: View {
     private func loadFromAPI() async {
         let data = await SleepService.shared.fetchLatest(userId: LoginUserStorage.userId ?? "")
         await MainActor.run {
+            // 【UI 01｜修正】没有同步数据时保留用户选择的来源，显示对应空状态。
             loadedData = data
-            if data == nil { selectedScenario = .noData }
         }
     }
 
     // MARK: - 无数据 / 未授权空状态（优雅降级）
     private var noDataPlaceholder: some View {
-        VStack(spacing: AppleGlassStyle.spacingMD) {
-            // 空状态图标：手表 + 斜杠，表达「未获取到 Watch 数据」
-            ZStack {
-                Circle()
-                    .fill(Color.gray.opacity(0.1))
-                    .frame(width: 88, height: 88)
-                Image(systemName: "watch.slash")
-                    .font(.system(size: 36))
-                    .foregroundStyle(AppleGlassStyle.textTertiary)
-            }
-            .padding(.top, AppleGlassStyle.spacingLG)
-
-            Text("未获取到 Watch 睡眠数据")
-                .font(.headline)
-                .foregroundStyle(AppleGlassStyle.textPrimary)
-
-            Text("请授权健康权限并佩戴设备过夜监测")
-                .font(.subheadline)
-                .foregroundStyle(AppleGlassStyle.textSecondary)
-
-            // 空状态下的参考引导文案（仅作展示说明，不构成诊断）
-            ComplianceText(text: "睡眠监测数据依赖 Apple Watch 传感器采集，未授权或未佩戴时无法生成恢复评分。")
-        }
-        .padding(.vertical, AppleGlassStyle.spacingLG)
+        FitEmptyState(icon: "moon.zzz", title: "暂无睡眠记录",
+                      detail: "没有可显示的同步数据。可以切换数据来源，预览不同的恢复状态。")
     }
 
     // MARK: - 恢复评分总览卡（分数 + 星级 + 状态文案）
@@ -348,8 +328,7 @@ struct SleepRecoveryView: View {
                 stageItem(icon: "eye", label: "夜间清醒", hours: data.awakeHours, color: .gray)
             }
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+        .fitCard()
     }
 
     /// 阶段条目：图标 + 名称 + 时长
@@ -404,8 +383,7 @@ struct SleepRecoveryView: View {
                 legendItem(color: .gray, label: "清醒 \(String(format: "%.0f%%", awakeRatio * 100))")
             }
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+        .fitCard()
     }
 
     /// 单个比例段（占比 0 时隐藏；占比小但非 0 时保留最小可见宽度）
@@ -471,8 +449,7 @@ struct SleepRecoveryView: View {
             // 指标参考说明（仅作趋势参考，不做诊断）
             ComplianceText(text: "静息心率与 HRV 仅作恢复趋势参考，单次数值波动受多种因素影响，不构成健康评估。")
         }
-        .padding(AppleGlassStyle.spacingMD)
-        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
+        .fitCard()
     }
 
     // MARK: - 智能建议入口按钮
@@ -481,29 +458,27 @@ struct SleepRecoveryView: View {
             showSuggestion = true
         } label: {
             Label("查看今日训练建议", systemImage: "lightbulb.fill")
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, AppleGlassStyle.spacingMD)
-                .background(
-                    SleepRecoveryStatus.from(score: currentData?.recoveryScore ?? 0).color,
-                    in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                )
         }
+        .buttonStyle(FitPrimaryButtonStyle())
     }
 
-    // MARK: - 数据源场景切换器（实时数据 + 概念演示覆盖）
+    // 【UI 01｜修正】用菜单代替五段长标签，避免截字。
     private var scenarioPicker: some View {
-        VStack(spacing: AppleGlassStyle.spacingXS) {
-            Picker("数据源", selection: $selectedScenario) {
-                ForEach(SleepRecoveryMockScenario.allCases) { scenario in
-                    Text(scenario.rawValue).tag(scenario)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("数据来源").font(.headline)
+                Spacer()
+                Picker("数据来源", selection: $selectedScenario) {
+                    ForEach(SleepRecoveryMockScenario.allCases) { scenario in
+                        Text(scenario.rawValue).tag(scenario)
+                    }
                 }
+                .pickerStyle(.menu)
             }
-            .pickerStyle(.segmented)
-
-            ComplianceText(text: "【实时数据】默认展示后端同步的睡眠数据；其余为概念演示覆盖场景，用于展示三套状态与空状态闭环。")
+            Text(selectedScenario == .auto ? "显示最近同步或缓存的记录。" : "演示场景，不代表你的实际睡眠。")
+                .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
         }
+        .fitCard()
     }
 
     // MARK: - 常驻免责声明模块（固定文案，一字不变）
@@ -550,7 +525,7 @@ struct SleepRecoverySuggestionSheet: View {
     var onIgnore: () -> Void = {}        // 忽略建议回调
 
     var body: some View {
-        VStack(spacing: 0) {
+        ScrollView {
             // 顶部免责声明条（复用项目统一规范）
             HStack(spacing: AppleGlassStyle.spacingXS) {
                 Image(systemName: "info.circle")
