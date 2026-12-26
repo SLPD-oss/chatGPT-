@@ -1,7 +1,9 @@
 """
 药品路由: POST /api/drug/lookup, POST /api/drug/risk-check
 """
-from fastapi import APIRouter, Query
+from app.models.sync_tombstone import SyncTombstone
+from fastapi import APIRouter, Query, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 from app.schemas.drug import DrugLookupRequest, DrugRiskCheckRequest
 from app.services.mock import mock_drug_lookup, mock_drug_risk_check
 
@@ -29,33 +31,35 @@ async def get_drug_list(
 ):
     """获取用户用药记录列表"""
     from sqlalchemy import select
-    from app.database import get_db
+    from app.database import async_session_factory
     from app.models.drug_record import DrugRecord
 
     try:
-        async for session in get_db():
+        async with async_session_factory() as session:
             result = await session.execute(
                 select(DrugRecord)
                 .where(DrugRecord.user_id == user_id)
                 .order_by(DrugRecord.created_at.desc())
             )
             records = result.scalars().all()
-            break
+            deleted_ids = (await session.scalars(select(SyncTombstone.record_id).where(
+                SyncTombstone.user_id == user_id, SyncTombstone.kind == "drug"
+            ))).all()
 
         items = []
         for r in records:
             items.append({
                 "record_id": r.id,
                 "drug_name": r.drug_name,
+                "notes": r.notes,
                 "category": r.category,
                 "status": r.status,
                 "dosage": r.dosage,
                 "unit": r.unit,
                 "frequency": r.frequency,
-                "recorded_at": r.recorded_at.isoformat() if r.recorded_at else "",
+                "recorded_at": r.recorded_at.isoformat() + "Z" if r.recorded_at else "",
             })
 
-        return {"code": 0, "message": "ok", "data": {"records": items, "total": len(items)}}
-    except Exception as e:
-        print(f"[drug] 数据库查询失败: {e}")
-        return {"code": 0, "message": "ok", "data": {"records": [], "total": 0}}
+        return {"code": 0, "message": "ok", "data": {"deleted_ids": deleted_ids, "records": items, "total": len(items)}}
+    except SQLAlchemyError:
+        raise HTTPException(503, "记录暂不可用") from None

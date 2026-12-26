@@ -1,0 +1,3 @@
+-r requirements.txt
+httpx>=0.24
+aiosqlite>=0.19

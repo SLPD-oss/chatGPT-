@@ -1,7 +1,7 @@
 """
 用药记录表 ORM 模型
 """
-from sqlalchemy import Column, String, Float, DateTime, Integer, func
+from sqlalchemy import Column, Text, String, Float, DateTime, Integer, func
 from sqlalchemy.dialects.mysql import CHAR
 import uuid
 from app.database import Base
@@ -20,3 +20,4 @@ class DrugRecord(Base):
     frequency = Column(String(50), default="")
     recorded_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, server_default=func.now())
+    notes = Column(Text, nullable=True)

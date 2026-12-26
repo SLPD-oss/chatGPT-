@@ -1,15 +1,16 @@
 import Foundation
+// 【可靠性 03｜修正】健康记录改用按账号隔离的受保护文件。
 
 // MARK: - TrainingRecordRepository
 // 【Repository 层｜封装训练记录的本地持久化访问】
-// 职责：统一管理 TrainingRecordModel 列表的序列化/反序列化（当前基于 UserDefaults）
+// 职责：统一管理 TrainingRecordModel 列表的序列化/反序列化（按账号分开保存）
 // 设计逻辑：原先 TrainingRecordStorage 是 PhysiologyCalcTool.swift 文件末尾定义的内部类，
 // 职责割裂（计算工具类却管理持久化），现独立为 Repository，遵循单一职责原则。
 // key 与旧版保持一致（"trainingLog_v1"），确保升级不丢失已有的训练记录。
 struct TrainingRecordRepository {
 
-    /// UserDefaults 存储 key，与旧版保持一致；
-    /// 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录回退原始 key
+    /// 账号存储 key，与旧版保持一致；
+    /// 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录不读取业务数据
     private static var storageKey: String {
         AccountScopedStore.scopedKey("trainingLog_v1")
     }
@@ -23,7 +24,7 @@ struct TrainingRecordRepository {
 
     /// 从本地持久化读取全部训练记录，不存在时返回空数组
     static func loadAll() -> [TrainingRecordModel] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+        guard let data = AccountScopedStore.data(forKey: storageKey),
               let records = try? JSONDecoder().decode([TrainingRecordModel].self, from: data) else {
             return []
         }
@@ -35,7 +36,7 @@ struct TrainingRecordRepository {
     /// 将训练记录列表持久化到本地存储（全量覆盖）
     static func saveAll(_ records: [TrainingRecordModel]) {
         if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            AccountScopedStore.set(data, forKey: storageKey)
         }
     }
 
@@ -54,7 +55,7 @@ struct TrainingRecordRepository {
 
     /// 读取待删除墓碑记录（同步失败时保留，App 重启后继续重试删除）
     static func loadPendingDeletes() -> [TrainingRecordModel] {
-        guard let data = UserDefaults.standard.data(forKey: pendingDeletesKey),
+        guard let data = AccountScopedStore.data(forKey: pendingDeletesKey),
               let saved = try? JSONDecoder().decode([TrainingRecordModel].self, from: data) else {
             return []
         }
@@ -64,7 +65,7 @@ struct TrainingRecordRepository {
     /// 持久化待删除墓碑记录
     static func savePendingDeletes(_ records: [TrainingRecordModel]) {
         if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: pendingDeletesKey)
+            AccountScopedStore.set(data, forKey: pendingDeletesKey)
         }
     }
 

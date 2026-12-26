@@ -104,7 +104,8 @@ struct DrugLookupResponse: Decodable {
     let category: String
     let category_display: String
     let aliases: [String]
-    let is_prescription: Bool
+    // 【可靠性 03｜修正】内置目录未命中时处方属性未知。
+    let is_prescription: Bool?
     let risk_tags: [String]
 }
 
@@ -169,6 +170,7 @@ struct BodyDataUploadRequest: Encodable {
 }
 
 struct BodyDataUploadResponse: Decodable {
+    let success: Bool
     let record_id: String
     let created_at: String
 }
@@ -191,6 +193,8 @@ struct BodyLatestResponse: Decodable {
 
 // MARK: - 饮食记录
 struct MealTodayResponse: Decodable {
+    // 【可靠性 03｜修正】历史记录仅在确认远端已删除时移除。
+    let deleted_ids: [UUID]?
     let date: String
     let meals: [MealItemResponse]
     let totals: MealTotalsResponse
@@ -206,6 +210,8 @@ struct MealItemResponse: Decodable {
     let fiber_g: Double
     let kcal: Double
     let recorded_at: String
+    // 【可靠性 03｜修正】按餐传递份量、来源与附加营养信息，兼容旧记录。
+    let details: MealDetails?
 }
 
 struct MealTotalsResponse: Decodable {
@@ -217,7 +223,31 @@ struct MealTotalsResponse: Decodable {
 }
 
 // MARK: - 训练记录
+// 【可靠性 03｜修正】同步训练动作的完整可选明细，保留不含明细的旧记录。
+struct TrainingDetails: Codable {
+    let muscleGroups: Set<MuscleGroup>
+    let targetSubMuscleGroups: [String]?
+    let notes: String
+    let treadmillSpeed: Double?
+    let treadmillSlope: Double?
+    let hiitGroupCount: Int?
+    let hiitWorkSecond: Int?
+    let hiitRestSecond: Int?
+
+    init(_ record: TrainingRecordModel) {
+        muscleGroups = record.muscleGroups
+        targetSubMuscleGroups = record.targetSubMuscleGroups
+        notes = record.notes
+        treadmillSpeed = record.treadmillSpeed
+        treadmillSlope = record.treadmillSlope
+        hiitGroupCount = record.hiitGroupCount
+        hiitWorkSecond = record.hiitWorkSecond
+        hiitRestSecond = record.hiitRestSecond
+    }
+}
+
 struct TrainingHistoryResponse: Decodable {
+    let deleted_ids: [UUID]?
     let records: [TrainingItemResponse]
     let total: Int
 }
@@ -232,10 +262,12 @@ struct TrainingItemResponse: Decodable {
     let duration_minutes: Int
     let estimated_kcal: Double
     let recorded_at: String
+    let details: TrainingDetails?
 }
 
 // MARK: - 用药记录
 struct DrugListResponse: Decodable {
+    let deleted_ids: [UUID]?
     let records: [DrugItemResponse]
     let total: Int
 }
@@ -249,20 +281,23 @@ struct DrugItemResponse: Decodable {
     let unit: String
     let frequency: String
     let recorded_at: String
+    let notes: String?
 }
 
 // MARK: - 睡眠恢复
+// 【可靠性 03｜修正】两种上传入口都保留缺测和上报来源，按醒来日归档。
 struct SleepRecordUploadRequest: Encodable {
     let user_id: String
     let sleep_date: String
     let total_sleep_hours: Double
-    let core_sleep_hours: Double
-    let deep_sleep_hours: Double
-    let rem_sleep_hours: Double
-    let awake_hours: Double
-    let resting_heart_rate: Int
-    let avg_hrv: Int
+    let core_sleep_hours: Double?
+    let deep_sleep_hours: Double?
+    let rem_sleep_hours: Double?
+    let awake_hours: Double?
+    let resting_heart_rate: Int?
+    let avg_hrv: Int?
     let source: String
+    let recorded_at: String
 }
 
 struct SleepRecordUploadResponse: Decodable {
@@ -271,25 +306,19 @@ struct SleepRecordUploadResponse: Decodable {
     let updated: Bool
 }
 
-/// GET /api/sleep/latest 响应 data 结构（含后端派生指标与训练建议）
+// 【可靠性 03｜修正】显式区分空记录与接口异常，不读取缺少来源校验标记的旧接口数据。
 struct SleepLatestResponse: Decodable {
-    let record_id: String
-    let sleep_date: String
-    let total_sleep_hours: Double
-    let core_sleep_hours: Double
-    let deep_sleep_hours: Double
-    let rem_sleep_hours: Double
-    let awake_hours: Double
-    let resting_heart_rate: Int
-    let avg_hrv: Int
-    let source: String
-    let recovery_score: Int
-    let recovery_status: String
-    let consecutive_low_score_days: Int
-    let suggestion: SleepSuggestionResponse?
+    let record: SleepItemResponse?
+
+    private enum CodingKeys: String, CodingKey { case has_record }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let hasRecord = try fields.decode(Bool.self, forKey: .has_record)
+        record = hasRecord ? try SleepItemResponse(from: decoder) : nil
+    }
 }
 
-/// GET /api/sleep/history 响应 data 结构
 struct SleepHistoryResponse: Decodable {
     let records: [SleepItemResponse]
     let total: Int
@@ -299,25 +328,25 @@ struct SleepItemResponse: Decodable {
     let record_id: String
     let sleep_date: String
     let total_sleep_hours: Double
-    let core_sleep_hours: Double
-    let deep_sleep_hours: Double
-    let rem_sleep_hours: Double
-    let awake_hours: Double
-    let resting_heart_rate: Int
-    let avg_hrv: Int
+    let core_sleep_hours: Double?
+    let deep_sleep_hours: Double?
+    let rem_sleep_hours: Double?
+    let awake_hours: Double?
+    let resting_heart_rate: Int?
+    let avg_hrv: Int?
     let source: String
-    let recovery_score: Int
+    let recorded_at: String
+    let algorithm_version: String
+    let baseline_nights: Int
+    let recovery_score: Int?
     let recovery_status: String
     let consecutive_low_score_days: Int
 }
 
-struct SleepSuggestionResponse: Decodable {
-    let title: String
-    let message: String
-}
-
 // MARK: - 身体数据上传（补充 user_id）
 struct BodyDataUploadRequestWithUser: Encodable {
+    // 【可靠性 03｜修正】每次新测量独立编号，超时重试使用原编号。
+    let record_id: String
     let height_cm: Double
     let weight_kg: Double
     let age: Int
@@ -384,6 +413,8 @@ struct MealSyncRecord: Encodable {
     let carbs_g: Double
     let fiber_g: Double
     let kcal: Double
+    // 【可靠性 03｜修正】按餐传递份量、来源与附加营养信息，兼容旧记录。
+    let details: MealDetails?
 }
 
 struct TrainingSyncRecord: Encodable {
@@ -398,6 +429,7 @@ struct TrainingSyncRecord: Encodable {
     let weight_kg: Double
     let duration_minutes: Int
     let estimated_kcal: Double
+    let details: TrainingDetails?
 }
 
 struct DrugSyncRecord: Encodable {
@@ -411,6 +443,7 @@ struct DrugSyncRecord: Encodable {
     let dosage: String
     let unit: String
     let frequency: String
+    let notes: String?
 }
 
 /// 待删除用药记录（删除传播）：优先按 record_id（后端行 ID）删除，缺失时按幂等键兜底
@@ -445,12 +478,12 @@ struct SupplementSyncRecord: Encodable {
 struct SleepSyncRecord: Encodable {
     let sleep_date: String
     let total_sleep_hours: Double
-    let core_sleep_hours: Double
-    let deep_sleep_hours: Double
-    let rem_sleep_hours: Double
-    let awake_hours: Double
-    let resting_heart_rate: Int
-    let avg_hrv: Int
+    let core_sleep_hours: Double?
+    let deep_sleep_hours: Double?
+    let rem_sleep_hours: Double?
+    let awake_hours: Double?
+    let resting_heart_rate: Int?
+    let avg_hrv: Int?
     let source: String
     let recorded_at: String
 }
@@ -460,6 +493,13 @@ struct SyncBatchResponse: Decodable {
     let sync_id: String
     let synced_at: String
     let stats: SyncBatchStats
+    // 【可靠性 03｜修正】缺少确认清单的旧服务器响应不能当作已提交。
+    let deleted_ids: [String: [UUID]]
+    let obsolete_ids: [String: [UUID]]
+    let cleared_drugs: Bool
+
+    func deletedIDs(_ kind: String) -> Set<UUID> { Set(deleted_ids[kind] ?? []) }
+    func obsoleteIDs(_ kind: String) -> Set<UUID> { Set(obsolete_ids[kind] ?? []) }
 }
 
 struct SyncBatchStats: Decodable {

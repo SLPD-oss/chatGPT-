@@ -21,4 +21,7 @@ async def get_supplement_plan(body: SupplementPlanRequest):
         waist_cm=body.waist_cm,
         neck_cm=body.neck_cm,
     )
+    # 【可靠性 03｜修正】缺少可行方案时明确返回无法估算，不给出矛盾的个人目标。
+    if data is None:
+        return {"code": 1422, "message": "缺少可用的估算基础", "data": None}
     return {"code": 0, "message": "ok", "data": data}

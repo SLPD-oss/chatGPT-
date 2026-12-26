@@ -1,4 +1,5 @@
 import Foundation
+// 【可靠性 03｜修正】健康记录改用按账号隔离的受保护文件。
 
 // MARK: - WeightRecord
 // 【体重追踪】单条体重记录：记录日期 + 体重数值
@@ -16,13 +17,13 @@ struct WeightRecord: Identifiable, Codable {
 }
 
 // MARK: - WeightHistoryStore
-// 【体重追踪】体重历史本地持久化（UserDefaults + JSON）
+// 【体重追踪】体重历史本地持久化（受保护文件 + JSON）
 // 遵循项目 Repository 模式：统一封装序列化细节，后续可平滑切换 CoreData/CloudKit
 // key 与项目惯例一致（v1 版本号），保证升级不丢数据
 struct WeightHistoryStore {
 
-    /// UserDefaults 存储 key；
-    /// 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录回退原始 key
+    /// 账号存储 key；
+    /// 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录不读取业务数据
     private static var storageKey: String {
         AccountScopedStore.scopedKey("weightHistory_v1")
     }
@@ -31,7 +32,7 @@ struct WeightHistoryStore {
 
     /// 读取全部体重记录（按日期升序返回，图表直接用）
     static func load() -> [WeightRecord] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+        guard let data = AccountScopedStore.data(forKey: storageKey),
               let records = try? JSONDecoder().decode([WeightRecord].self, from: data) else {
             return []
         }
@@ -43,7 +44,7 @@ struct WeightHistoryStore {
     /// 保存全部体重记录
     static func save(_ records: [WeightRecord]) {
         if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            AccountScopedStore.set(data, forKey: storageKey)
         }
     }
 
@@ -78,6 +79,6 @@ struct WeightHistoryStore {
 
     /// 清空全部体重记录（预留：用户重置数据时使用）
     static func clear() {
-        UserDefaults.standard.removeObject(forKey: storageKey)
+        AccountScopedStore.removeObject(forKey: storageKey)
     }
 }

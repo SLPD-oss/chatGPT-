@@ -53,46 +53,37 @@ struct PhysiologyCalcTool {
         return sex == .male ? base + 5 : base - 161
     }
 
-    // MARK: - 【保守减脂热量计算逻辑】饮食营养目标分配（500~600kcal温和缺口，上限锁死600）
+    // 【可靠性 03｜修正】目标只基于完整的成人档案。活动系数已含日常运动，不重复叠加训练热量。
+    static func targets(for body: BodyDataModel) -> NutritionTargets? {
+        let weight = body.weightKg
+        guard (18...120).contains(body.age),
+              body.heightCm > 0, body.heightCm <= 300, weight > 0, weight <= 700,
+              body.bmr > 0 else { return nil }
 
-    /// 循证保守减脂方案：饮食基础缺口500~600kcal，强制上限600，最低1200kcal保底
-    /// 保护基础代谢与内分泌激素水平，适配长期减脂需求，杜绝激进减脂参数
-    /// 后期对接云端营养数据库仅替换此函数内部配比参数，上层UI无需改动
-    static func calculateNutritionTargets(
-        sex: Sex, weightKg: Double, heightCm: Double, age: Int = 25
-    ) -> NutritionTargets {
-        let bmr = calculateBMR(sex: sex, weightKg: weightKg, heightCm: heightCm, age: age)
-        // 饮食基础缺口目标600kcal，若BMR较低则自动收窄至500kcal区间，最低摄入不低于1200kcal
-        let idealTarget = max(bmr - 600, 1200)
-        // 实际饮食基础缺口 = BMR - 每日摄入（严格≤600）
-        let baseDeficit = bmr - idealTarget
-        let dailyKcal = idealTarget
+        let factor: Double
+        switch body.activityLevel {
+        case .sedentary: factor = 1.2
+        case .light: factor = 1.375
+        case .moderate: factor = 1.55
+        case .active: factor = 1.725
+        case .veryActive: factor = 1.9
+        }
+        let tdee = body.bmr * factor
+        let protein = weight * 2
+        let fiber = 25.0
+        // 预留 100 g 可消化碳水，再同时满足脂肪 25% 与 0.8 g/kg 的现有下限。
+        let fixed = protein * 4 + fiber * 2 + 100 * 4
+        let daily = max(tdee - 600, 1200, fixed / 0.75, fixed + weight * 0.8 * 9)
+        guard daily <= tdee else { return nil }
+        let fat = max(daily * 0.25 / 9, weight * 0.8)
+        let carbs = (daily - protein * 4 - fat * 9 - fiber * 2) / 4
+        return NutritionTargets(dailyKcal: daily, proteinG: protein, fatG: fat,
+                                carbsG: carbs, fiberG: fiber, bmr: body.bmr, baseDeficit: tdee - daily)
+    }
 
-        // 循证保守蛋白质配比：1.6~2.0g/kg取2.0g/kg
-        let proteinG = weightKg * 2.0
-
-        // 脂肪占每日总摄入25%，不低于0.8g/kg保底
-        let fatKcal = dailyKcal * 0.25
-        let fatG = max(fatKcal / 9, weightKg * 0.8)
-
-        // 膳食纤维最低25g
-        let fiberG: Double = 25
-
-        // 碳水补剩余，不低于100g保底（保护代谢与运动表现）
-        let proteinKcal = proteinG * 4
-        let fiberKcal = fiberG * 2
-        let carbsKcal = dailyKcal - proteinKcal - (fatG * 9) - fiberKcal
-        let carbsG = max(carbsKcal / 4, 100)
-
-        return NutritionTargets(
-            dailyKcal: dailyKcal,
-            proteinG: proteinG,
-            fatG: fatG,
-            carbsG: carbsG,
-            fiberG: fiberG,
-            bmr: bmr,
-            baseDeficit: baseDeficit
-        )
+    // 【可靠性 03｜修正】碳水项包含添加糖、不含膳食纤维。单餐与合计共用一套计算。
+    static func foodEnergy(protein: Double, fat: Double, carbs: Double, fiber: Double) -> Double {
+        protein * 4 + fat * 9 + carbs * 4 + fiber * 2
     }
 
     // MARK: - 【当日训练消耗汇总】自动汇总当日力量+有氧训练记录的消耗卡路里
@@ -103,23 +94,6 @@ struct PhysiologyCalcTool {
     static func sumTodayTrainingConsume() -> Double {
         // 【解耦改动】从 TrainingRecordStorage 迁移至 TrainingRecordRepository
         return TrainingRecordRepository.sumTodayTrainingConsume()
-    }
-
-    // MARK: - 【总热量缺口叠加计算】饮食基础缺口 + 当日运动总消耗
-
-    /// 总热量缺口 = 饮食基础缺口 + 当日运动消耗
-    /// 饮食基础缺口来自NutritionTargets内存储的baseDeficit（≤600kcal）
-    static func calcTotalCalorieDeficit(baseDeficit: Double, exerciseConsume: Double) -> Double {
-        return baseDeficit + exerciseConsume
-    }
-
-    // MARK: - 【总热量缺口超标阈值判断】800大卡警戒线
-
-    /// 总缺口＞800kcal → 循证医学风险：长期过大缺口损伤基础代谢、扰乱内分泌
-    /// 单纯饮食基础缺口上限600不会触发；仅叠加运动消耗后才可能超标
-    /// 返回true时SupplementView唤起风险弹窗
-    static func isDeficitOverWarningThreshold(_ totalDeficit: Double) -> Bool {
-        return totalDeficit > 800
     }
 
     // MARK: - 【ACSM 跑步机代谢公式热量计算】坡度-速度-体重-时长四因素
@@ -229,7 +203,7 @@ struct NutritionTargets: Codable {
     let carbsG: Double
     let fiberG: Double
     let bmr: Double
-    // 【保守减脂热量计算逻辑】饮食基础缺口，≤600kcal，供总缺口叠加计算使用
+    // 【可靠性 03｜修正】计划差值 = 估算每日消耗 − 摄入目标。
     let baseDeficit: Double
 
     static let storageKey = "nutritionTargets_v2"

@@ -1,104 +1,93 @@
 import Foundation
 
-// MARK: - BodyDataRepository
-// 【Repository 层｜封装身体数据的本地持久化访问】
-// 职责：统一管理 BodyDataModel 的序列化/反序列化（当前基于 UserDefaults）
-// 设计逻辑：View 层不再直接调用 UserDefaults + JSONDecoder/Encoder，
-// 改为调用此 Repository 的方法。后续切换到 CoreData 或 CloudKit 时，
-// 只需修改此文件内部实现，所有调用方无需改动。
-// key 与旧版保持一致（"saved_bodyData"），确保升级不丢失用户已有数据。
 struct BodyDataRepository {
+    private static var storageKey: String { AccountScopedStore.scopedKey("saved_bodyData") }
 
-    /// UserDefaults 存储 key，与旧版保持一致以保证向后兼容；
-    /// 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录回退原始 key
-    private static var storageKey: String {
-        AccountScopedStore.scopedKey("saved_bodyData")
+    // 【可靠性 03｜修正】档案、测量时间、待提交 ID 在同一个受保护文件内原子保存。
+    // 断网或服务端已提交但回包丢失时，重试沿用原测量 ID，不能把旧档案标为新测量。
+    private struct Snapshot: Codable {
+        let model: BodyDataModel
+        let measuredAt: Date
+        let pendingID: UUID?
     }
 
-    // MARK: - 读取
-
-    /// 从本地持久化读取身体数据，不存在时返回空值 BodyDataModel 实例
-    static func load() -> BodyDataModel {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let model = try? JSONDecoder().decode(BodyDataModel.self, from: data) else {
-            return BodyDataModel()
-        }
-        return model
+    private static func snapshot() -> Snapshot? {
+        guard let data = AccountScopedStore.data(forKey: storageKey) else { return nil }
+        if let saved = try? JSONDecoder().decode(Snapshot.self, from: data) { return saved }
+        // 旧档案缺少测量时间。保留原值，用户重新保存后才参与跨设备时间比较。
+        guard let legacy = try? JSONDecoder().decode(BodyDataModel.self, from: data) else { return nil }
+        return Snapshot(model: legacy, measuredAt: .distantPast, pendingID: nil)
     }
 
-    /// 读取身体数据并返回可选值（nil 表示从未保存过）
-    static func loadOptional() -> BodyDataModel? {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let model = try? JSONDecoder().decode(BodyDataModel.self, from: data) else {
-            return nil
-        }
-        return model
-    }
+    static func loadOptional() -> BodyDataModel? { snapshot()?.model }
+    static func load() -> BodyDataModel { loadOptional() ?? BodyDataModel() }
+    static var pending: Bool { snapshot()?.pendingID != nil }
+    static var modified: Date? { snapshot()?.measuredAt }
 
-    // MARK: - 写入
-
-    /// 将身体数据持久化到本地存储
-    static func save(_ model: BodyDataModel) {
-        if let data = try? JSONEncoder().encode(model) {
-            UserDefaults.standard.set(data, forKey: storageKey)
-        }
-    }
-
-    // MARK: - 便捷查询
-
-    /// 判断用户体脂率是否高于阈值（用于训练页 TFCC 腕损伤风险判断）
-    /// - Parameter threshold: 体脂率阈值，默认 30%
-    /// - Returns: true 表示体脂率高于阈值
     static func isBodyFatAboveThreshold(_ threshold: Double = 30) -> Bool {
-        guard let bodyData = loadOptional() else { return false }
-        return bodyData.bodyFatPercent > threshold
+        guard let body = loadOptional() else { return false }
+        return body.bodyFatPercent > threshold
     }
-}
 
-// MARK: - 云端同步（网络层扩展）
-// 【网络层 | BodyDataRepository 云端同步】
-// 新增 syncToCloud 方法，将身体数据异步上传至后端 PUT /api/body。
-// 失败时静默处理（数据已在本地保存），不影响用户操作。
-// 设计逻辑：这是 Repository 层的网络扩展，不修改原有本地读写接口，
-// 调用方可以选择只存本地，或存本地+同步云端。
+    private static func save(_ value: Snapshot) -> Bool {
+        guard let data = try? JSONEncoder().encode(value) else { return false }
+        return AccountScopedStore.set(data, forKey: storageKey)
+    }
 
-extension BodyDataRepository {
+    private static func refreshTargets(_ model: BodyDataModel) {
+        if let targets = PhysiologyCalcTool.targets(for: model) {
+            NutritionTargetsRepository.save(targets)
+        } else { NutritionTargetsRepository.clear() }
+    }
 
-    /// 将身体数据上传至云端（静默失败，不影响本地使用）
-    static func syncToCloud(_ model: BodyDataModel) async {
+    static func acceptRemote(_ model: BodyDataModel, measuredAt: Date) -> Bool {
+        if let current = snapshot() {
+            guard current.pendingID == nil, current.measuredAt != .distantPast,
+                  measuredAt > current.measuredAt else { return false }
+        }
+        guard save(Snapshot(model: model, measuredAt: measuredAt, pendingID: nil)) else { return false }
+        refreshTargets(model)
+        return true
+    }
+
+    @discardableResult
+    static func saveAndSync(_ model: BodyDataModel) -> Bool {
+        guard let uid = LoginUserStorage.userId, !uid.isEmpty else { return false }
+        let value = Snapshot(model: model, measuredAt: Date(), pendingID: UUID())
+        guard save(value) else { return false }
+        refreshTargets(model)
+        let session = APIClient.shared.sessionID
+        Task { @MainActor in
+            guard session == APIClient.shared.sessionID, uid == LoginUserStorage.userId else { return }
+            await retryPending()
+        }
+        return true
+    }
+
+    // 【可靠性 03｜修正】发出前锁定账号和测量 ID，回包时只确认这一笔。
+    @MainActor
+    static func retryPending() async {
+        guard let value = snapshot(), let id = value.pendingID,
+              let uid = LoginUserStorage.userId, let session = APIClient.shared.sessionID else { return }
         let formatter = ISO8601DateFormatter()
-        let dateStr = formatter.string(from: Date())
-
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let model = value.model
         let body = BodyDataUploadRequestWithUser(
-            height_cm: model.heightCm,
-            weight_kg: model.weightKg,
-            age: model.age,
-            sex: model.sex.rawValue,
-            chest_cm: model.chestCm,
-            waist_cm: model.waistCm,
-            neck_cm: model.neckCm,
-            hip_cm: model.hipCm,
-            body_fat_percent: model.bodyFatPercent,
+            record_id: id.uuidString, height_cm: model.heightCm,
+            weight_kg: model.weightKg, age: model.age, sex: model.sex.rawValue,
+            chest_cm: model.chestCm, waist_cm: model.waistCm, neck_cm: model.neckCm,
+            hip_cm: model.hipCm, body_fat_percent: model.bodyFatPercent,
             activity_level: model.activityLevel.rawValue,
-            recorded_at: dateStr,
-            user_id: LoginUserStorage.userId ?? ""
+            recorded_at: formatter.string(from: value.measuredAt), user_id: uid
         )
         do {
-            let _: BodyDataUploadResponse = try await APIClient.shared.put(
-                "/api/body", body: body
-            )
-            print("[BodyDataRepository] 云端同步成功")
+            let result: BodyDataUploadResponse = try await APIClient.shared.put("/api/body", body: body)
+            guard result.success, UUID(uuidString: result.record_id) == id,
+                  session == APIClient.shared.sessionID, uid == LoginUserStorage.userId,
+                  snapshot()?.pendingID == id else { return }
+            _ = save(Snapshot(model: model, measuredAt: value.measuredAt, pendingID: nil))
         } catch {
-            // 静默失败，数据已在本地保存
-            print("[BodyDataRepository] 云端同步失败: \(error.localizedDescription)")
-        }
-    }
-
-    /// 保存到本地 + 同步云端（二合一便捷方法）
-    static func saveAndSync(_ model: BodyDataModel) {
-        save(model)
-        Task {
-            await syncToCloud(model)
+            // 保留同一个待同步 ID，下次回到前台再试。
         }
     }
 }

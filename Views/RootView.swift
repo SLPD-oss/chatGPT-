@@ -6,8 +6,9 @@ import SwiftUI
 
 struct RootView: View {
     // 【合规整改｜协议版本化】协议内容版本号：每次修改协议文案后递增，触发已装用户重新确认
-    // 依据《个人信息保护法》第 24 条：处理规则变更应重新取得用户同意
-    static let agreementVersion = "2026-08-05"
+    // 【可靠性 03｜修正】数据来源及同步说明有变，升级后重新确认。
+    static let agreementVersion = "reliability-03"
+    @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("agreedLocalLaw") private var agreedLocalLaw: Bool = false
     @AppStorage("agreedApplePolicy") private var agreedApplePolicy: Bool = false
@@ -21,23 +22,22 @@ struct RootView: View {
     var body: some View {
         Group {
             if allAgreed {
-                //【修改代码】路由判断：已签协议 → 校验登录状态
-                // 正常重启（isUserLogined=true）→ 直接进主页；退出重置后（isUserLogined=false）→ 强制跳登录页
-                if isUserLogined {
-                    // 已签协议 + 已登录 → 直接进入主界面
+                // 【可靠性 03｜修正】登录状态、账号、钥匙串会话及有效期都符合才呈现业务页面。
+                if isUserLogined, let session = APIClient.shared.sessionID {
                     MainTabContentView()
-                } else {
-                    // 新增：已签协议但未登录 → 跳转登录注册页面
-                    LoginAuthView {
-                        isUserLogined = true
-                        // 【方案A】登录成功后切换账号上下文：
-                        // userId 已在登录流程写入 LoginUserStorage，
-                        // 此处触发一次性迁移 + 重建内存单例（用药/肌酸）
-                        AccountScopedStore.accountDidChange()
-                        // 【网络层对接】登录成功后后台预加载全模块数据
-                        Task {
-                            // 静默加载，失败不阻塞
+                        .id(session)
+                        .task(id: session) {
+                            guard let expiry = APIClient.shared.expiresAt else { return }
+                            do {
+                                try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
+                            } catch { return }
+                            AuthService.shared.checkExpiration()
                         }
+                } else {
+                    LoginAuthView {
+                        guard APIClient.shared.isLoggedIn else { return }
+                        AccountScopedStore.accountDidChange()
+                        isUserLogined = true
                     }
                 }
             } else {
@@ -51,7 +51,11 @@ struct RootView: View {
                 }
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { AuthService.shared.checkExpiration() }
+        }
         .onAppear {
+            AuthService.shared.checkExpiration()
             if firstOpenFlag {
                 firstOpenFlag = false
             }

@@ -10,7 +10,21 @@
 状态映射：≥80 good（恢复良好）/ ≥60 mild（轻度恢复不足）/ <60 severe（恢复严重不足）
 派生指标（不落库）：recovery_score / recovery_status / consecutive_low_score_days
 """
-from typing import List, Optional
+from datetime import timedelta
+import math
+from typing import Optional
+
+from app.schemas.sleep import ROUNDING_TOLERANCE
+
+# 【可靠性 03｜修正】最少有效夜数是产品保护阈值，尚未进行医学或运动表现验证。
+ALGORITHM_VERSION = "sleep-v2"
+BASELINE_DAYS = 7
+MIN_BASELINE_NIGHTS = 3
+STREAK_WINDOW = 7
+MEASUREMENTS = (
+    "total_sleep_hours", "core_sleep_hours", "deep_sleep_hours", "rem_sleep_hours",
+    "awake_hours", "resting_heart_rate", "avg_hrv",
+)
 
 # ── 常量 ──
 TARGET_TOTAL_HOURS = 7.5
@@ -37,14 +51,18 @@ def compute_score(
     avg_hrv: int,
     baseline_hrv: Optional[float] = None,
     baseline_rhr: Optional[float] = None,
-) -> int:
-    """计算单夜 0-100 恢复评分。
-
-    基线缺省时使用通用参考值（HRV 60ms / 静息心率 60bpm），
-    有个人近 7 天历史时优先传入个人基线，实现相对比较。
-    """
-    baseline_hrv = baseline_hrv if baseline_hrv and baseline_hrv > 0 else 60.0
-    baseline_rhr = baseline_rhr if baseline_rhr and baseline_rhr > 0 else 60.0
+) -> int | None:
+    """资料或个人基线缺失时，不得回退到人群默认数值。"""
+    values = (total_hours, deep_hours, rem_hours, awake_hours,
+              resting_heart_rate, avg_hrv, baseline_hrv, baseline_rhr)
+    if any(value is None or not math.isfinite(value) for value in values):
+        return None
+    if not (0 < total_hours <= 24 and 0 <= deep_hours and 0 <= rem_hours and 0 <= awake_hours
+            and total_hours + awake_hours <= 24 + ROUNDING_TOLERANCE
+            and deep_hours + rem_hours <= total_hours + ROUNDING_TOLERANCE
+            and 0 < resting_heart_rate <= 300 and 0 < avg_hrv <= 1000
+            and baseline_hrv > 0 and baseline_rhr > 0):
+        return None
 
     # 1) 睡眠时长分（30）
     if total_hours >= TARGET_TOTAL_HOURS:
@@ -61,7 +79,7 @@ def compute_score(
     structure_score = _clamp(deep_score + awake_score + rem_score, 0, 25)
 
     # 3) HRV 分（25，相对个人基线）
-    hrv_ratio = avg_hrv / baseline_hrv if baseline_hrv > 0 else 1.0
+    hrv_ratio = avg_hrv / baseline_hrv
     hrv_score = _clamp(25.0 * min(hrv_ratio, 1.6), 0, 25)
 
     # 4) 静息心率分（20，相对个人基线）
@@ -73,8 +91,9 @@ def compute_score(
     return int(round(_clamp(duration_score + structure_score + hrv_score + rhr_score)))
 
 
-def status_of(score: int) -> str:
-    """0-100 分 → 状态枚举（与前端 SleepRecoveryStatus 分级一致）"""
+def status_of(score: int | None) -> str:
+    if score is None:
+        return "insufficient"
     if score >= SCORE_GOOD:
         return "good"
     if score >= SCORE_MILD:
@@ -82,35 +101,56 @@ def status_of(score: int) -> str:
     return "severe"
 
 
-def consecutive_low_days(scores: List[int]) -> int:
-    """从最近一夜（列表首位，最新在前）往前数，连续 score < 60 的天数。
-    约定：scores 按日期倒序传入（最新一夜在第一位）。"""
-    count = 0
-    for score in scores:
-        if score < LOW_SCORE_THRESHOLD:
-            count += 1
-        else:
-            break
-    return count
+def _complete(row) -> bool:
+    if row.source not in {"manual", "healthkit"} or any(
+        getattr(row, key) is None or not math.isfinite(getattr(row, key)) for key in MEASUREMENTS
+    ):
+        return False
+    stages = row.deep_sleep_hours + row.core_sleep_hours + row.rem_sleep_hours
+    return (
+        min(row.deep_sleep_hours, row.core_sleep_hours, row.rem_sleep_hours, row.awake_hours) >= 0
+        and 0 < row.total_sleep_hours <= 24
+        and row.total_sleep_hours + row.awake_hours <= 24 + ROUNDING_TOLERANCE
+        and stages > 0 and abs(stages - row.total_sleep_hours) <= ROUNDING_TOLERANCE
+        and 0 < row.avg_hrv <= 1000 and 0 < row.resting_heart_rate <= 300
+    )
 
 
-def suggestion_for(score: int, consecutive_days: int) -> dict:
-    """按状态 + 连续低分天数生成训练建议（文案与前端三套状态文案对齐）"""
-    status = status_of(score)
-    if status == "good":
-        return {
-            "title": "今日恢复状态良好",
-            "message": "睡眠与身体恢复状态优秀，可正常执行原定力量、有氧训练计划",
+def assess_nights(records):
+    """【可靠性 03｜修正】逐日计算；查询范围、当日及以后的数据不影响此前的基线。"""
+    valid = {r.sleep_date: r for r in records if _complete(r)}
+    results = {}
+    yesterday = timedelta(days=1)
+    for row in sorted(records, key=lambda r: r.sleep_date):
+        day = row.sleep_date
+        baseline = []
+        for delta in range(1, BASELINE_DAYS + 1):
+            prior = valid.get(day - timedelta(days=delta))
+            if prior is not None and prior.source == row.source:
+                baseline.append(prior)
+
+        score = None
+        if day in valid and len(baseline) >= MIN_BASELINE_NIGHTS:
+            score = compute_score(
+                row.total_sleep_hours, row.deep_sleep_hours, row.rem_sleep_hours, row.awake_hours,
+                row.resting_heart_rate, row.avg_hrv,
+                baseline_hrv=sum(r.avg_hrv for r in baseline) / len(baseline),
+                baseline_rhr=sum(r.resting_heart_rate for r in baseline) / len(baseline),
+            )
+
+        # 只连接相邻、同来源且均可评分的夜晚。最多显示近七日，保证不同查询范围结果一致。
+        streak = 0
+        if score is not None and score < LOW_SCORE_THRESHOLD:
+            prev = valid.get(day - yesterday)
+            if prev is not None and prev.source == row.source:
+                streak = results[day - yesterday]["consecutive_low_score_days"]
+            streak = min(STREAK_WINDOW, streak + 1)
+
+        results[day] = {
+            "algorithm_version": ALGORITHM_VERSION,
+            "baseline_nights": len(baseline),
+            "recovery_score": score,
+            "recovery_status": status_of(score),
+            "consecutive_low_score_days": streak,
         }
-    if status == "mild":
-        return {
-            "title": "轻度恢复不足提醒",
-            "message": "睡眠结构一般、自主神经活跃度偏低，建议今日适当下调训练重量与组数，降低高强度训练占比",
-        }
-    # severe
-    title = "重度休息建议" if consecutive_days >= 2 else "恢复不足提醒"
-    message = "睡眠碎片化偏高、身体应激状态较高（关联皮质醇偏高趋势），不建议进行力量训练、高强度有氧"
-    if consecutive_days >= 2:
-        message += f"。已连续 {consecutive_days} 晚评分偏低，今日建议以休息与低强度活动为主"
-    message += "。推荐替代方案：轻度散步、低强度活动，饮食清淡、维持蛋白、不加大热量缺口"
-    return {"title": title, "message": message}
+    return results

@@ -1,105 +1,80 @@
 import Foundation
 
-// MARK: - SleepRecoveryData
-// 【睡眠模块｜本地展示数据模型】
-// 后端 SleepLatestResponse 的本地映射，字段命名与前端既有 SleepRecoveryMockData 对齐，
-// 使 SleepRecoveryView 渲染逻辑无需大改即可接入真实数据。
-// status 由后端 recovery_status（good/mild/severe）映射到前端 SleepRecoveryStatus 枚举。
-struct SleepRecoveryData: Codable, Identifiable {
-    var id: String { sleepDate }
-    let sleepDate: String
-    let totalSleepHours: Double       // 昨夜睡眠总时长（小时）
-    let coreSleepHours: Double        // 核心睡眠时长（小时）
-    let deepSleepHours: Double        // 深睡眠时长（小时）
-    let remSleepHours: Double         // REM 睡眠时长（小时）
-    let awakeHours: Double            // 夜间清醒时长（小时）
-    let restingHeartRate: Int         // 晨起静息心率（次/分）
-    let avgHRV: Int                   // 夜间平均 HRV（ms）
-    let recoveryScore: Int            // 后端自研 0-100 恢复评分
-    let consecutiveLowScoreDays: Int  // 后端计算的连续低分天数
-    let recoveryStatusRaw: String     // good / mild / severe
-    let suggestionTitle: String?      // 后端训练建议标题
-    let suggestionMessage: String?    // 后端训练建议正文
-
-    /// 前端三套状态枚举（后端 status 映射；未知值回退 good）
-    var status: SleepRecoveryStatus {
-        SleepRecoveryStatus.from(score: recoveryScore)
+// 【可靠性 03｜修正】按设备本地的公历醒来日判断时效，旧记录只供回看。
+// 界面只采信新接口确认的完整测量和个人基线，不把缺失值换成 0。
+extension SleepItemResponse {
+    static func localDay(_ date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
     }
 
-    /// 四个睡眠阶段总时长（用于占比可视化）
-    var totalStageHours: Double {
-        coreSleepHours + deepSleepHours + remSleepHours + awakeHours
+    var missingMeasurements: [String] {
+        var missing = [String]()
+        if core_sleep_hours == nil || deep_sleep_hours == nil || rem_sleep_hours == nil {
+            missing.append("完整睡眠分期")
+        }
+        if awake_hours == nil { missing.append("清醒时长") }
+        if (resting_heart_rate ?? 0) <= 0 { missing.append("静息心率") }
+        if (avg_hrv ?? 0) <= 0 { missing.append("HRV") }
+        return missing
+    }
+
+    var assessmentUnavailableReason: String? {
+        if source == "demo" { return nil }
+        guard sleep_date == Self.localDay() else {
+            return "最近一条记录的醒来日为 \(sleep_date)。仅供回顾，不用于今天的评估。"
+        }
+        if !missingMeasurements.isEmpty {
+            return "缺少" + missingMeasurements.joined(separator: "、") + "，暂不评分。"
+        }
+        guard baseline_nights >= 3 else {
+            return "此前 7 天有 \(baseline_nights) 晚同来源的完整记录。至少需要 3 晚才能计算个人基线。"
+        }
+        guard let score = recovery_score, (0...100).contains(score),
+              ["good", "mild", "severe"].contains(recovery_status) else {
+            return "测量数据暂时无法用于评估。"
+        }
+        return nil
     }
 }
 
-// MARK: - SleepService
-// 【网络层｜睡眠恢复数据服务】
-// 职责：拉取最新一夜睡眠数据（GET /api/sleep/latest）、上报单夜数据（POST /api/sleep/records）。
-// 降级链：后端可用 → 后端数据；后端不可用 → 本地缓存；两者皆无 → nil（前端走空状态降级）。
 final class SleepService {
     static let shared = SleepService()
     private init() {}
 
-    /// 拉取最新一夜睡眠恢复数据
-    func fetchLatest(userId: String) async -> SleepRecoveryData? {
-        guard !userId.isEmpty else { return SleepRecordRepository.loadLatest() }
-        do {
-            let resp: SleepLatestResponse = try await APIClient.shared.get("/api/sleep/latest?user_id=\(userId)")
-            let data = SleepRecoveryData(
-                sleepDate: resp.sleep_date,
-                totalSleepHours: resp.total_sleep_hours,
-                coreSleepHours: resp.core_sleep_hours,
-                deepSleepHours: resp.deep_sleep_hours,
-                remSleepHours: resp.rem_sleep_hours,
-                awakeHours: resp.awake_hours,
-                restingHeartRate: resp.resting_heart_rate,
-                avgHRV: resp.avg_hrv,
-                recoveryScore: resp.recovery_score,
-                consecutiveLowScoreDays: resp.consecutive_low_score_days,
-                recoveryStatusRaw: resp.recovery_status,
-                suggestionTitle: resp.suggestion?.title,
-                suggestionMessage: resp.suggestion?.message
-            )
-            SleepRecordRepository.saveLatest(data)
-            return data
-        } catch {
-            // 网络不可用 → 回退本地缓存
-            print("[SleepService] 拉取睡眠数据失败，回退本地缓存: \(error.localizedDescription)")
-            return SleepRecordRepository.loadLatest()
+    // 【可靠性 03｜修正】不读写可能混入演示记录的旧缓存，保留空响应与失败之间的区别。
+    func fetchLatest(userId: String) async throws -> SleepItemResponse? {
+        guard !userId.isEmpty, userId == LoginUserStorage.userId,
+              let session = APIClient.shared.sessionID else { throw APIError.unauthorized }
+        let today = SleepItemResponse.localDay()
+        let response: SleepLatestResponse = try await APIClient.shared.get(
+            "/api/sleep/latest?user_id=\(userId)&through_date=\(today)"
+        )
+        try Task.checkCancellation()
+        guard userId == LoginUserStorage.userId, session == APIClient.shared.sessionID else {
+            throw APIError.unauthorized
         }
-    }
-
-    /// 上报一夜睡眠数据（静默失败，不影响本地展示）
-    func upload(_ record: SleepRecordUploadRequest) async {
-        do {
-            let _: SleepRecordUploadResponse = try await APIClient.shared.post("/api/sleep/records", body: record)
-            print("[SleepService] 睡眠数据上报成功")
-        } catch {
-            print("[SleepService] 睡眠数据上报失败: \(error.localizedDescription)")
+        guard let record = response.record else { return nil }
+        guard ["manual", "healthkit"].contains(record.source),
+              record.algorithm_version == "sleep-v2",
+              ISO8601DateFormatter().date(from: record.recorded_at) != nil else {
+            throw APIError.decodeFailed
         }
-    }
-}
-
-// MARK: - SleepRecordRepository
-// 【Repository 层｜睡眠数据本地缓存】
-// 职责：缓存最近一次拉取的最新一夜数据，供无网络时离线展示。
-struct SleepRecordRepository {
-    /// 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录回退原始 key
-    private static var storageKey: String {
-        AccountScopedStore.scopedKey("sleepLatest_v1")
+        return record
     }
 
-    static func loadLatest() -> SleepRecoveryData? {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let model = try? JSONDecoder().decode(SleepRecoveryData.self, from: data) else {
-            return nil
+    // 【可靠性 03｜修正】上传必须向调用方传递写入失败或版本冲突。
+    func upload(_ record: SleepRecordUploadRequest) async throws {
+        guard record.user_id == LoginUserStorage.userId, let session = APIClient.shared.sessionID else {
+            throw APIError.unauthorized
         }
-        return model
-    }
-
-    static func saveLatest(_ model: SleepRecoveryData) {
-        if let data = try? JSONEncoder().encode(model) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+        let _: SleepRecordUploadResponse = try await APIClient.shared.post("/api/sleep/records", body: record)
+        guard record.user_id == LoginUserStorage.userId, session == APIClient.shared.sessionID else {
+            throw APIError.unauthorized
         }
     }
 }

@@ -128,7 +128,7 @@ struct MedicineView: View {
             )) {
                 Button("知道了", role: .cancel) { drugManager.lastSyncError = nil }
             } message: {
-                Text("用药记录尚未同步到云端，将自动重试。\(drugManager.lastSyncError ?? "")")
+                Text("用药记录尚未同步到云端，\(drugManager.lastSyncError ?? "")")
             }
         }
     }
@@ -232,65 +232,38 @@ struct MedicineView: View {
         }
     }
 
-    // 【网络层对接】从后端 API 加载用药记录
-    // 【Bug 修复｜数据合并】原实现存在两处缺陷（用药数据膨胀问题的前端放大器）：
-    // ① 映射时硬编码 createdAt: Date() 重建时间戳 → 每次拉取后 recorded_at 变化，
-    //    使后端幂等键 (user_id, drug_name, recorded_at) 失效，再次同步产生重复；
-    // ② 后端非空时整体替换本地 records → 本地未同步的新增记录被覆盖丢失。
-    // 修复：解析后端 recorded_at 保留稳定时间戳；record_id 映射为本地 id（打通删除/更新闭环）；
-    //       拉取改为按 id 合并（后端记录 upsert 到本地，未同步记录保留）。
+    // 【可靠性 03｜修正】先同步本机变更。读取期间若账号或本地版本变化，丢弃旧响应。
+    @MainActor
     private func loadDrugsFromAPI() async {
-        guard let uid = LoginUserStorage.userId, !uid.isEmpty else { return }
+        guard let uid = LoginUserStorage.userId, let session = APIClient.shared.sessionID else { return }
+        if drugManager.needsSync { await drugManager.syncToBackend() }
+        guard session == APIClient.shared.sessionID, !drugManager.needsSync else { return }
+        let version = drugManager.revision
         do {
             let resp: DrugListResponse = try await APIClient.shared.get("/api/drug/list?user_id=\(uid)")
-            if !resp.records.isEmpty {
-                let backendRecords = resp.records.map { item -> DrugRecordModel in
-                    DrugRecordModel(
-                        id: UUID(uuidString: item.record_id) ?? UUID(),
-                        drugName: item.drug_name,
-                        category: DrugCategory(rawValue: item.category) ?? .other,
-                        status: DrugStatus(rawValue: item.status) ?? .viewing,
-                        dosage: item.dosage,
-                        unit: item.unit,
-                        frequency: item.frequency,
-                        createdAt: Self.parseBackendDate(item.recorded_at),
-                        notes: ""
-                    )
-                }
-                await MainActor.run {
-                    // 【删除同步修复】按 id 合并：后端记录更新/新增到本地，本地未同步记录保留（不再整体替换）。
-                    // ① 跳过墓碑：本地已标记删除（pendingDeletes）的记录，即使后端仍返回也忽略，防止「复活」；
-                    // ② 匹配升级为 id 或幂等键 (drugName, createdAt 秒级容差)：后端 record_id 解析失败产生
-                    //    随机 UUID、或本地新增记录时间戳为纳秒精度时，同一条记录仍能被幂等键命中，避免刷新重复膨胀。
-                    let manager = DrugDataManager.shared
-                    let pending = manager.pendingDeletes
-                    let before = manager.records.count
-                    var merged = manager.records
-                    for backendRecord in backendRecords {
-                        if pending.contains(where: { Self.isSameRecord($0, backendRecord) }) {
-                            continue
-                        }
-                        if let idx = merged.firstIndex(where: { Self.isSameRecord($0, backendRecord) }) {
-                            merged[idx] = backendRecord
-                        } else {
-                            merged.append(backendRecord)
-                        }
-                    }
-                    manager.records = merged
-                    manager.saveToStorage()
-                    print("[MedicineView] 从后端合并 \(backendRecords.count) 条用药记录（本地原 \(before) 条 → 合并后 \(merged.count) 条）")
-                }
+            guard session == APIClient.shared.sessionID, uid == LoginUserStorage.userId,
+                  version == drugManager.revision, !drugManager.needsSync else { return }
+            let obsolete = Set(resp.deleted_ids ?? [])
+            var merged = drugManager.records.filter { !obsolete.contains($0.id) }
+            for item in resp.records {
+                guard let id = UUID(uuidString: item.record_id) else { continue }
+                let index = merged.firstIndex { $0.id == id }
+                let value = DrugRecordModel(
+                    id: id, drugName: item.drug_name,
+                    category: DrugCategory(rawValue: item.category) ?? .other,
+                    status: DrugStatus(rawValue: item.status) ?? .syncing,
+                    dosage: item.dosage, unit: item.unit, frequency: item.frequency,
+                    createdAt: Self.parseBackendDate(item.recorded_at),
+                    notes: item.notes ?? index.map { merged[$0].notes } ?? ""
+                )
+                if let index { merged[index] = value } else { merged.append(value) }
             }
+            drugManager.records = merged
+            drugManager.saveToStorage(changed: false)
         } catch {
-            print("[MedicineView] 后端加载用药记录失败: \(error.localizedDescription)")
+            guard session == APIClient.shared.sessionID else { return }
+            drugManager.lastSyncError = "无法刷新，当前显示本机记录。"
         }
-    }
-
-    /// 判断两条记录是否为同一条：id 相同，或幂等键 (drugName, createdAt) 匹配（秒级容差，兼容本地纳秒精度 vs 后端秒精度）
-    private static func isSameRecord(_ a: DrugRecordModel, _ b: DrugRecordModel) -> Bool {
-        if a.id == b.id { return true }
-        guard a.drugName == b.drugName else { return false }
-        return abs(a.createdAt.timeIntervalSince(b.createdAt)) < 1.0
     }
 
     /// 解析后端 recorded_at（兼容 ISO8601 带时区 / 无时区两种格式），失败回退当前时间
@@ -568,7 +541,7 @@ struct AddDrugSheet: View {
 
                     // 【网络层对接】药品风险标签展示
                     if let result = drugLookupResult {
-                        if result.is_prescription {
+                        if result.is_prescription == true {
                             HStack {
                                 Image(systemName: "prescription")
                                     .font(.caption)

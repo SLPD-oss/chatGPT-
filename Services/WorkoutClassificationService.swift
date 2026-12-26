@@ -24,6 +24,15 @@ final class WorkoutClassificationService {
     enum AerobicSubType: String, CaseIterable {
         case steadyCardio = "匀速有氧"
         case hiit = "HIIT高强度间歇"
+
+        // 【可靠性 03｜修正】协议值与中文界面名称分开处理。
+        init?(apiValue: String?) {
+            switch apiValue {
+            case "hiit", "HIIT高强度间歇": self = .hiit
+            case "steadyCardio", "匀速有氧": self = .steadyCardio
+            default: return nil
+            }
+        }
     }
 
     // MARK: - 体脂风险判定（依赖 Repository）

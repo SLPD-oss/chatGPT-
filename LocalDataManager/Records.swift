@@ -45,6 +45,18 @@ enum MealType: String, Codable, CaseIterable, Identifiable {
 
 // MARK: - MealRecordModel & DietRecord (DietView用)
 
+// 【可靠性 03｜修正】餐食附加信息随主记录增删和同步。旧记录没有此字段时仍可读取。
+struct MealDetails: Codable {
+    let water_l: Double
+    let sodium_mg: Double
+    let caffeine_mg: Double
+    let added_sugar_g: Double
+    let serving_amount: Double
+    let serving_unit: String
+    let source: String?
+    let time_zone: String?
+}
+
 struct MealRecordModel: Identifiable, Codable {
     let id: UUID
     var foodName: String
@@ -59,18 +71,20 @@ struct MealRecordModel: Identifiable, Codable {
     var servingUnit: String
     // 新增：食物热量识别来源标记，nil=手动录入，"camera"=相机AI识别
     var recognitionSource: String?
+    var details: MealDetails?
     var createdAt: Date
 
     init(id: UUID = UUID(), foodName: String = "", mealType: MealType = .breakfast,
          proteinGrams: Double = 0, fatGrams: Double = 0, carbsGrams: Double = 0,
          dietaryFiber: Double? = nil, kcal: Double = 0,
          servingAmount: Double = 1, servingUnit: String = "份",
-         recognitionSource: String? = nil, createdAt: Date = Date()) {
+         recognitionSource: String? = nil, createdAt: Date = Date(), details: MealDetails? = nil) {
         self.id = id; self.foodName = foodName; self.mealType = mealType
         self.proteinGrams = proteinGrams; self.fatGrams = fatGrams; self.carbsGrams = carbsGrams
         self.dietaryFiber = dietaryFiber; self.kcal = kcal
         self.servingAmount = servingAmount; self.servingUnit = servingUnit
         self.recognitionSource = recognitionSource; self.createdAt = createdAt
+        self.details = details
     }
 }
 

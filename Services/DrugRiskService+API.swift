@@ -1,36 +1,21 @@
 import Foundation
 
-// MARK: - DrugRiskService + API
-// 【网络层 | 药物风险校验 API 扩展】
-// 新增 async 方法优先请求后端 /api/drug/risk-check，
-// 网络不可用时降级到本地喹诺酮黑名单。
-
 extension DrugRiskService {
+    // 【可靠性 03｜修正】只有已确认在用的药品参与检查；服务不可用不能等同于未命中。
+    enum Check { case unavailable, matched, notMatched, noActiveRecords }
 
-    /// 从后端校验药物风险，失败时降级到本地黑名单
-    func hasHighTendonRiskFromAPI() async -> Bool {
-        let activeDrugs = DrugDataManager.shared.records
-            .filter { $0.status != .stopped }
-            .map { ActiveDrugItem(
-                drug_name: $0.drugName,
-                dosage: $0.dosage,
-                unit: $0.unit,
-                frequency: $0.frequency
-            )}
-        guard !activeDrugs.isEmpty else { return false }
-
+    @MainActor
+    func tendonRisk() async -> Check {
+        let names = Set(DrugDataManager.shared.records.filter { $0.status == .viewing && !$0.isDeleted }
+            .map { $0.drugName.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        guard !names.isEmpty else { return .noActiveRecords }
+        let drugs = names.map { ActiveDrugItem(drug_name: $0, dosage: "", unit: "", frequency: "") }
+        let req = DrugRiskCheckRequest(active_drugs: drugs, training_type: "strength", target_muscle_groups: [])
         do {
-            let req = DrugRiskCheckRequest(
-                active_drugs: activeDrugs,
-                training_type: "strength",
-                target_muscle_groups: []
-            )
-            let resp: DrugRiskCheckResponse = try await APIClient.shared.post(
-                "/api/drug/risk-check", body: req
-            )
-            return resp.has_risk
+            let resp: DrugRiskCheckResponse = try await APIClient.shared.post("/api/drug/risk-check", body: req)
+            return resp.has_risk ? .matched : .notMatched
         } catch {
-            return false
+            return .unavailable
         }
     }
 }

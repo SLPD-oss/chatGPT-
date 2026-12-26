@@ -1,14 +1,4 @@
-"""
-模拟数据生成服务 — 数据库未就绪时使用
-"""
-import uuid
-from datetime import datetime, timedelta
-
-# ── 工具函数 ──
-
-def _mock_token():
-    """生成模拟 JWT 令牌"""
-    return f"eyJmock_{uuid.uuid4().hex[:24]}"
+"""本地规则与食品示例库。不提供身份或用户记录的模拟回退。"""
 
 
 def _bmi(weight_kg, height_cm):
@@ -28,64 +18,45 @@ def _bmi_zone(bmi):
     return "肥胖"
 
 
-# ── 各 API Mock 数据 ──
-
-def mock_login(phone, password, device_id):
-    return {
-        "token": _mock_token(),
-        "refresh_token": _mock_token(),
-        "expires_in": 86400,
-        "user": {
-            "user_id": f"u_{uuid.uuid4().hex[:8]}",
-            "phone": phone[:3] + "****" + phone[-4:],
-            "nickname": "健身达人",
-            "avatar_url": "https://cdn.fitquant.com/avatars/default.png",
-            "identity": "enthusiast",
-        }
-    }
-
-
 def mock_supplement_plan(weight_kg, height_cm, age, sex, body_fat_percent, activity_level, waist_cm, neck_cm):
+    # 【可靠性 03｜修正】与 Swift 共用计算口径，活动系数已含日常训练。
+    from app.schemas.supplement import ACTIVITY_FACTORS
     bmi = _bmi(weight_kg, height_cm)
     bmr = _bmr(sex, weight_kg, height_cm, age)
-    tdee = round(bmr * 1.55)
-    protein_target = round(weight_kg * 1.8, 1)
-    daily_kcal = max(round(bmr - 600), 1200)
-    fat_g = round(daily_kcal * 0.25 / 9, 1)
-    protein_g = round(weight_kg * 2.0, 1)
-    fiber_g = 25
-    protein_kcal = protein_g * 4
-    fiber_kcal = fiber_g * 2
-    carbs_kcal = daily_kcal - protein_kcal - (fat_g * 9) - fiber_kcal
-    carbs_g = max(round(carbs_kcal / 4), 100)
+    tdee = bmr * ACTIVITY_FACTORS[activity_level]
+    protein_g = weight_kg * 2.0
+    fiber_g = 25.0
+    fixed = protein_g * 4 + fiber_g * 2 + 100 * 4
+    daily_kcal = max(tdee - 600, 1200, fixed / 0.75, fixed + weight_kg * 0.8 * 9)
+    if bmr <= 0 or daily_kcal > tdee:
+        return None  # 现有下限与预计消耗冲突，暂停个性化估算。
+    fat_g = max(daily_kcal * 0.25 / 9, weight_kg * 0.8)
+    carbs_g = (daily_kcal - protein_g * 4 - fat_g * 9 - fiber_g * 2) / 4
 
     return {
         "bmi": bmi,
         "bmi_screening_zone": _bmi_zone(bmi),
         "tdee_kcal": float(tdee),
-        "bmr_kcal": round(bmr, 1),
-        "protein_target_g": protein_target,
-        "protein_note": "1.8g/kg 体重 · 运动人群推荐量",
-        "whey_scoops_ref": round(protein_target / 30, 1),
+        "bmr_kcal": bmr,
+        "protein_target_g": protein_g,
+        "protein_note": "2.0 g/kg 体重 · 仅为记录参考",
+        "whey_scoops_ref": round(protein_g / 30, 1),
         "creatine_mg_per_day": 5000,
         "creatine_note": "单水肌酸维持期推荐 5g/日",
-        "vitamin_d3_iu_per_day": 2000,
+        "vitamin_d3_iu_per_day": 800,
         "fish_oil_mg_per_day": min(round(weight_kg * 30), 2000),
         "water_liters_ref": round(weight_kg * 0.033, 1),
         "body_fat_estimate_pct": body_fat_percent,
-        "body_fat_note": "U.S. Navy 公式估算",
+        "body_fat_note": "来自身体档案",
         "nutrition_targets": {
             "daily_kcal": float(daily_kcal),
             "protein_g": protein_g,
             "fat_g": fat_g,
             "carbs_g": float(carbs_g),
             "fiber_g": float(fiber_g),
-            "base_deficit_kcal": round(bmr - daily_kcal, 1),
+            "base_deficit_kcal": tdee - daily_kcal,
         },
-        "literature_refs": [
-            {"title": "ISSN 运动营养综述", "doi": "10.XXXX/xxxx1"},
-            {"title": "ACSM 立场声明: 蛋白质摄入", "doi": "10.XXXX/xxxx2"},
-        ]
+        "literature_refs": [],
     }
 
 
@@ -111,7 +82,7 @@ def mock_food_recognition(food_name):
                  "confidence": 0.87, "display_name": "全麦面包"},
     }
     for keyword, data in mapping.items():
-        if keyword in name:
+        if name in (keyword, data["display_name"]):
             return {
                 "food_name": data["display_name"],
                 "confidence": data["confidence"],
@@ -119,24 +90,18 @@ def mock_food_recognition(food_name):
                 "nutrition_per_100g": {
                     "protein_g": data["protein_g"],
                     "fat_g": data["fat_g"],
-                    "carbs_g": data["carbs_g"],
+                    "carbs_g": max(0, data["carbs_g"] - data["fiber_g"]),
                     "fiber_g": data["fiber_g"],
-                    "kcal": data["kcal"],
+                    "kcal": (data["protein_g"] * 4 + data["fat_g"] * 9
+                             + max(0, data["carbs_g"] - data["fiber_g"]) * 4 + data["fiber_g"] * 2),
                     "sodium_mg": data["sodium_mg"],
                     "sugar_g": data["sugar_g"],
                 },
                 "possible_alternatives": [],
                 "allergen_warnings": [],
             }
-    # 默认值
-    return {
-        "food_name": f"{name}（估算）",
-        "confidence": 0.70,
-        "serving_size_g": 100,
-        "nutrition_per_100g": {"protein_g": 10, "fat_g": 5, "carbs_g": 20, "fiber_g": 2, "kcal": 150, "sodium_mg": 100, "sugar_g": 5},
-        "possible_alternatives": [],
-        "allergen_warnings": [],
-    }
+    # 【可靠性 03｜修正】未收录的食物明确返回无匹配，保留用户的录入草稿。
+    return None
 
 
 def mock_drug_lookup(drug_name):
@@ -159,7 +124,7 @@ def mock_drug_lookup(drug_name):
                 "common_unit": "mg",
                 "is_prescription": data["prescription"],
                 "risk_tags": data["tags"],
-                "from_database": "国家药品监督管理局 NMPA",
+                "from_database": "内置名称映射，未核验药品数据库",
             }
     return {
         "drug_name": name,
@@ -168,9 +133,9 @@ def mock_drug_lookup(drug_name):
         "aliases": [],
         "common_dosage": "",
         "common_unit": "mg",
-        "is_prescription": False,
+        "is_prescription": None,
         "risk_tags": [],
-        "from_database": "国家药品监督管理局 NMPA",
+        "from_database": "内置名称映射，未核验药品数据库",
     }
 
 
@@ -178,7 +143,7 @@ def mock_drug_risk_check(drug_names):
     """模拟药物-运动风险校验"""
     high_risk_quinolones = ["左氧氟沙星", "氧氟沙星", "环丙沙星", "莫西沙星", "诺氟沙星"]
     risks = []
-    for name in drug_names:
+    for name in dict.fromkeys(drug_names):
         for q in high_risk_quinolones:
             if q in name:
                 risks.append({
@@ -189,6 +154,7 @@ def mock_drug_risk_check(drug_names):
                     "suggestion": "建议暂时降低大重量推拉抗阻训练负荷，待药物停用后逐步恢复原有强度",
                     "literature_refs": [{"title": "FDA 喹诺酮安全警告", "url": "https://www.fda.gov/drugs/drug-safety-and-availability"}],
                 })
+                break  # 一个药名只取首个最长匹配
     return {"has_risk": len(risks) > 0, "risks": risks}
 
 
@@ -233,7 +199,7 @@ def mock_workout_classify(action_name):
 
     # 先匹配力量动作
     for keyword, (group, subs, kcal) in strength_map.items():
-        if keyword in name:
+        if keyword in name.lower():
             return {
                 "action_name": name,
                 "training_type": "strength",
@@ -249,7 +215,7 @@ def mock_workout_classify(action_name):
 
     # 再匹配有氧动作
     for keyword, (group, subs, sub_type, wrist_risk) in cardio_map.items():
-        if keyword in name:
+        if keyword in name.lower():
             return {
                 "action_name": name,
                 "training_type": "cardio",
@@ -259,7 +225,7 @@ def mock_workout_classify(action_name):
                 "sub_muscle_options": [],
                 "is_high_risk_wrist": wrist_risk,
                 "estimated_kcal_per_min": 8.0 if sub_type == "hiit" else 5.0,
-                "common_equipment": ["跑步机"] if sub_type == "steadyCardio" else [],
+                "common_equipment": [keyword] if keyword in ("跑步机", "动感单车", "椭圆机") else [],
                 "difficulty": "intermediate",
             }
 
@@ -276,81 +242,3 @@ def mock_workout_classify(action_name):
         "common_equipment": [],
         "difficulty": "beginner",
     }
-
-
-def mock_upload_body():
-    """模拟身体数据上传返回"""
-    return {"record_id": f"body_rec_{uuid.uuid4().hex[:8]}", "created_at": datetime.now().isoformat()}
-
-
-def mock_body_history():
-    """模拟身体数据历史"""
-    today = datetime.now()
-    records = []
-    for i in range(30, 0, -1):
-        day = today - timedelta(days=i)
-        records.append({
-            "recorded_at": day.strftime("%Y-%m-%d"),
-            "weight_kg": round(72.0 - i * 0.05, 1),
-            "body_fat_percent": round(22.0 - i * 0.05, 1),
-        })
-    return {"records": records, "trend": {"weight_change_kg": -1.5, "body_fat_change_pct": -1.5}}
-
-
-def mock_sleep_latest():
-    """模拟最新一夜睡眠数据（数据库不可用降级；对齐前端"恢复良好"场景）"""
-    from app.services.sleep_score import suggestion_for
-    return {
-        "record_id": f"sleep_rec_{uuid.uuid4().hex[:8]}",
-        "sleep_date": (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d"),
-        "total_sleep_hours": 7.8,
-        "core_sleep_hours": 4.2,
-        "deep_sleep_hours": 1.6,
-        "rem_sleep_hours": 1.5,
-        "awake_hours": 0.5,
-        "resting_heart_rate": 52,
-        "avg_hrv": 68,
-        "source": "healthkit",
-        "recovery_score": 86,
-        "recovery_status": "good",
-        "consecutive_low_score_days": 0,
-        "suggestion": suggestion_for(86, 0),
-    }
-
-
-def mock_sleep_history():
-    """模拟近 7 夜睡眠历史（数据库不可用降级）"""
-    from app.services.sleep_score import compute_score, status_of, consecutive_low_days
-    today = datetime.now()
-    records = []
-    # 近 7 天从良好逐步波动，最近一晚恢复良好
-    nights = [
-        (7.8, 4.2, 1.6, 1.5, 0.5, 52, 68),
-        (7.5, 4.0, 1.5, 1.4, 0.6, 53, 66),
-        (7.9, 4.3, 1.7, 1.4, 0.5, 51, 70),
-        (7.6, 4.1, 1.5, 1.5, 0.5, 52, 67),
-        (7.4, 4.0, 1.4, 1.4, 0.6, 53, 64),
-        (7.2, 3.9, 1.3, 1.3, 0.7, 54, 60),
-        (7.7, 4.2, 1.6, 1.4, 0.5, 52, 69),
-    ]
-    scores = []
-    for i, (total, core, deep, rem, awake, rhr, hrv) in enumerate(nights):
-        score = compute_score(total, deep, rem, awake, rhr, hrv)
-        scores.append(score)
-        day = today - timedelta(days=len(nights) - i)
-        records.append({
-            "record_id": f"sleep_rec_{uuid.uuid4().hex[:8]}",
-            "sleep_date": day.strftime("%Y-%m-%d"),
-            "total_sleep_hours": total,
-            "core_sleep_hours": core,
-            "deep_sleep_hours": deep,
-            "rem_sleep_hours": rem,
-            "awake_hours": awake,
-            "resting_heart_rate": rhr,
-            "avg_hrv": hrv,
-            "source": "healthkit",
-            "recovery_score": score,
-            "recovery_status": status_of(score),
-            "consecutive_low_score_days": 0,
-        })
-    return {"records": records, "total": len(records)}

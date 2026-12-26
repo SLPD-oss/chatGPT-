@@ -363,11 +363,12 @@ struct BodyDataInputView: View {
         recalculate()
         importBodyFatToStorage()
 
-        // 生成营养素目标并本地持久化（【本次更新｜年龄输入】BMR 计算传入年龄）
-        let targets = PhysiologyCalcTool.calculateNutritionTargets(
-            sex: sex, weightKg: weightKg, heightCm: heightCm, age: age
-        )
-        targets.saveToStorage()
+        // 【可靠性 03｜修正】由完整身体档案推导目标，资料不足时不沿用旧方案。
+        if let targets = PhysiologyCalcTool.targets(for: BodyDataRepository.load()) {
+            NutritionTargetsRepository.save(targets)
+        } else {
+            NutritionTargetsRepository.clear()
+        }
 
         onComplete()
     }

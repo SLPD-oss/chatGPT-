@@ -24,14 +24,7 @@ struct LoginUserStorage {
         UserDefaults.standard.set(user.phone, forKey: phoneKey)
     }
 
-    /// 注册降级时模拟保存用户信息（后端不可用）
-    static func saveMock(phone: String, nickname: String) {
-        UserDefaults.standard.set(nickname, forKey: nicknameKey)
-        UserDefaults.standard.set("enthusiast", forKey: identityKey)
-        UserDefaults.standard.set("mock_\(UUID().uuidString)", forKey: userIdKey)
-        UserDefaults.standard.set(phone, forKey: phoneKey)
-    }
-
+    // 【可靠性 03｜修正】已移除离线模拟注册，只有认证成功才能保存身份。
     // MARK: - 读取
 
     /// 用户昵称，无数据时返回空字符串

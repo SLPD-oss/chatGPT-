@@ -1,12 +1,13 @@
 from pydantic import BaseModel, Field
 from typing import List, Optional
-from datetime import datetime
+from uuid import UUID
 
 class BodyDataUploadRequest(BaseModel):
+    record_id: UUID | None = None
     height_cm: float = Field(..., description="身高（厘米）", examples=[170])
     weight_kg: float = Field(..., description="体重（千克）", examples=[70.5])
     age: int = Field(..., description="年龄", examples=[25])
-    sex: str = Field(..., description="性别: male / female", examples=["male"])
+    sex: str = Field(..., pattern="^(male|female)$", description="性别: male / female", examples=["male"])
     chest_cm: float = Field(..., description="胸围（厘米）", examples=[92])
     waist_cm: float = Field(..., description="腰围（厘米）", examples=[78])
     neck_cm: float = Field(..., description="颈围（厘米）", examples=[38])
@@ -14,7 +15,7 @@ class BodyDataUploadRequest(BaseModel):
     body_fat_percent: float = Field(..., description="体脂率（%）", examples=[20.0])
     activity_level: str = Field(..., description="活动水平", examples=["moderate"])
     recorded_at: str = Field(..., description="测量时间 ISO8601", examples=["2026-07-22T08:00:00Z"])
-    user_id: str = Field("", description="用户ID（可选，降级mock时忽略）")
+    user_id: str = Field(..., min_length=1, max_length=36)
 
 class BodyDataUploadResponse(BaseModel):
     record_id: str = Field(..., examples=["body_rec_001"])

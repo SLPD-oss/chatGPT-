@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - Page2_RegisterPreviewView (注册方式预览)
 
-/// 【设计规范】展示三种注册方式（Apple ID / 微信 / 手机号），注册已对接后端 MySQL。
+/// 【可靠性 03｜修正】仅展示已接入的手机号登录，说明何时需要联网。
 struct Page2_RegisterPreviewView: View {
 
     // MARK: - Callbacks
@@ -19,8 +19,8 @@ struct Page2_RegisterPreviewView: View {
                     Label("手机号注册或登录", systemImage: "phone.fill").font(.headline)
                     Text("完成引导后，可以用手机号创建账号或登录已有账号。")
                     Divider()
-                    Label("其他登录方式", systemImage: "person.crop.circle").font(.headline)
-                    Text("微信、QQ 和 Apple ID 目前仅支持本地演示。")
+                    Label("账号保护", systemImage: "lock.shield.fill").font(.headline)
+                    Text("注册和登录时需要联网。登录过期后，请重新登录自己的账号。")
                 }
                 .fitCard()
                 Button("继续", action: onContinue).buttonStyle(FitPrimaryButtonStyle())

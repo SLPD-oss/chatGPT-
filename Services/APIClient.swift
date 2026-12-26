@@ -1,150 +1,229 @@
 import Foundation
+import Security
 
-// MARK: - APIError
-// 【网络层 | API 统一错误类型】
-// 设计逻辑：区分"网络不可用"(抛 networkUnavailable 触发 Service 降级)
-// 和"业务错误"(抛 businessError)。Service 层 catch 到 networkUnavailable 时
-// 自动降级到本地模拟数据，用户无感知。
 enum APIError: LocalizedError {
     case invalidURL
-    case networkUnavailable          // 网络不可用 → 触发 Service 层本地降级
+    case networkUnavailable
     case serverError(statusCode: Int)
     case decodeFailed
-    case unauthorized                // 401 → 清除 Token
+    case unauthorized
+    case storageUnavailable
     case businessError(code: Int, message: String)
 
     var errorDescription: String? {
         switch self {
-        case .networkUnavailable: return "网络不可用"
-        case .unauthorized: return "登录已过期"
-        case .serverError(let code): return "服务器错误(\(code))"
+        case .networkUnavailable: return "网络不可用，请检查连接后重试"
+        case .unauthorized: return "登录已过期，请重新登录"
+        case .storageUnavailable: return "无法安全保存登录凭据，请解锁设备后重新登录"
+        case .serverError(503): return "服务器暂时不可用，请稍后重试"
+        case .serverError(422): return "提交的数据有误，请检查后重试"
+        case .serverError(let code): return "服务器错误（\(code)）"
         case .businessError(_, let msg): return msg
-        case .invalidURL: return "地址错误"
-        case .decodeFailed: return "数据解析失败"
+        case .invalidURL: return "服务地址未配置或不安全"
+        case .decodeFailed: return "服务返回的数据无法读取，请检查版本或稍后重试"
         }
-    }
-
-    /// 是否为网络层错误（用于 Service 层判断是否降级到本地逻辑）
-    var isNetworkError: Bool {
-        if case .networkUnavailable = self { return true }
-        if case .serverError(let code) = self, code >= 500 { return true }
-        return false
     }
 }
 
-// MARK: - APIResponse
-/// 后端统一响应结构：{ code: 0, message: "ok", data: {...} }
 struct APIResponse<T: Decodable>: Decodable {
     let code: Int
     let message: String
     let data: T?
 }
 
-// MARK: - APIClient
-// 【网络层 | 统一异步 HTTP 客户端】
-// 职责：所有 API 请求的唯一入口，封装 GET/POST/PUT、JWT Token 管理、
-// 统一 JSON 解析、错误码处理。Service 层通过 APIClient.shared 调用。
-final class APIClient {
-    static let shared = APIClient()
-    private init() {}
+// 【可靠性 03｜修正】凭据只放本机钥匙串。普通偏好只记录随机的本次登录标记，
+// 重装后即使有残存的钥匙串条目，也不能据此恢复另一安装的登录状态。
+private struct DeviceSession: Codable {
+    let id: String
+    let token: String
+    let userID: String
+    let server: String
+    let expiresAt: Date
 
-    /// 后端地址（开发环境指向本地）
-    /// 注：iOS Simulator 中 127.0.0.1 指向模拟器自身，改用 localhost 路由到宿主机
-    var baseURL = "http://localhost:8000"
-
-    // MARK: - Token 管理
-
-    private var token: String? {
-        get { UserDefaults.standard.string(forKey: "api_token") }
-        set { UserDefaults.standard.set(newValue, forKey: "api_token") }
+    private static let marker = "fitquant.session.id"
+    private static var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Bundle.main.bundleIdentifier ?? "com.quantref.fit",
+            kSecAttrAccount as String: "FitQuant.session.v1"
+        ]
     }
 
-    var isLoggedIn: Bool { token != nil }
+    func save() throws {
+        var item = Self.query
+        item[kSecValueData as String] = try JSONEncoder().encode(self)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        Self.remove()
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else {
+            throw APIError.storageUnavailable
+        }
+        UserDefaults.standard.set(id, forKey: Self.marker)
+    }
 
-    func saveToken(_ newToken: String) { token = newToken }
-    func clearToken() { token = nil }
+    static func load() -> DeviceSession? {
+        guard let id = UserDefaults.standard.string(forKey: marker) else { return nil }
+        var request = query
+        request[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let value = try? JSONDecoder().decode(DeviceSession.self, from: data),
+              value.id == id else { return nil }
+        return value
+    }
 
-    // MARK: - 通用请求构建
+    static func remove() {
+        UserDefaults.standard.removeObject(forKey: marker)
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+// 【可靠性 03｜修正】服务地址应直接指向 API，避免带有口令或健康数据的请求被重定向。
+private final class FitQuantTransport: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+final class APIClient {
+    static let shared = APIClient()
+    private let http: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.httpCookieStorage = nil
+        return URLSession(configuration: config, delegate: FitQuantTransport(), delegateQueue: nil)
+    }()
+    private let baseURL: String
+
+    private init() {
+        // 【可靠性 03｜修正】旧版演示凭据不迁移，升级后必须重新登录。
+        UserDefaults.standard.removeObject(forKey: "api_token")
+        let configured = Bundle.main.object(forInfoDictionaryKey: "FitQuantAPIBaseURL") as? String ?? ""
+        #if DEBUG
+        let custom = ProcessInfo.processInfo.environment["FITQUANT_API_BASE_URL"] ?? configured
+        baseURL = custom.isEmpty ? "http://localhost:8000" : custom
+        #else
+        baseURL = configured
+        #endif
+    }
+
+    private var current: DeviceSession? {
+        guard let session = DeviceSession.load(), session.userID == LoginUserStorage.userId,
+              session.server == baseURL, session.expiresAt > Date() else { return nil }
+        return session
+    }
+
+    var sessionID: String? { current?.id }
+    var isLoggedIn: Bool { current != nil }
+    var expiresAt: Date? { current?.expiresAt }
+
+    @MainActor
+    func saveSession(_ response: LoginResponse) throws {
+        guard response.token.hasPrefix("fq3_"), response.expires_in > 0,
+              !response.user.user_id.isEmpty else { throw APIError.decodeFailed }
+        let session = DeviceSession(
+            id: UUID().uuidString, token: response.token, userID: response.user.user_id,
+            server: baseURL, expiresAt: Date().addingTimeInterval(Double(response.expires_in))
+        )
+        try session.save()
+        LoginUserStorage.save(from: response.user)
+    }
+
+    @MainActor
+    func clearToken() { DeviceSession.remove() }
+
+    // 【可靠性 03｜修正】退出立即清掉本机凭据。仅撤销退出时捕获的旧会话，
+    // 断网时由服务器按有效期回收，绝不利用稍后登录的新凭据重试。
+    @MainActor
+    func revokeSession() {
+        let session = DeviceSession.load()
+        clearToken()
+        guard let session, session.server == baseURL,
+              let request = try? buildRequest(method: "POST", path: "/api/auth/logout", session: session)
+        else { return }
+        Task { _ = try? await http.data(for: request) }
+    }
 
     private func buildRequest(
         method: String,
         path: String,
-        body: (any Encodable)? = nil
+        body: (any Encodable)? = nil,
+        session: DeviceSession? = nil
     ) throws -> URLRequest {
-        guard let url = URL(string: "\(baseURL)\(path)") else {
-            throw APIError.invalidURL
+        // 【可靠性 03｜修正】仅调试版本支持本机回环 HTTP。发布版必须明确配置 HTTPS。
+        guard let base = URLComponents(string: baseURL), let host = base.host, !host.isEmpty,
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              path.hasPrefix("/"), !path.hasPrefix("//") else { throw APIError.invalidURL }
+        var allowed = base.scheme?.lowercased() == "https"
+        #if DEBUG
+        if base.scheme == "http", ["localhost", "127.0.0.1"].contains(host.lowercased()) {
+            allowed = true
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 10
-
-        // 自动附加 JWT Token
-        if let token = token {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        #endif
+        let prefix = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+        guard allowed, let url = URL(string: prefix + path) else { throw APIError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 10
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let session {
+            request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
         }
-
-        // 编码请求体
-        if let body = body {
-            req.httpBody = try JSONEncoder().encode(AnyEncodable(body))
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(body)
         }
-        return req
+        return request
     }
 
-    // MARK: - 通用请求执行
-
-    /// 发送请求并解析返回的 data 字段为 T 类型
     func request<T: Decodable>(
-        method: String = "GET",
-        path: String,
-        body: (any Encodable)? = nil
+        method: String = "GET", path: String, body: (any Encodable)? = nil
     ) async throws -> T {
-        let req = try buildRequest(method: method, path: path, body: body)
-
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await URLSession.shared.data(for: req)
-        } catch {
-            // 网络不可达（超时/无网络）→ 抛出 networkUnavailable 触发降级
-            throw APIError.networkUnavailable
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw APIError.serverError(statusCode: 0)
-        }
-
-        // 401 → Token 过期，清除 Token
-        if httpResponse.statusCode == 401 {
-            clearToken()
+        let publicRoute = path == "/api/auth/login" || path == "/api/auth/register"
+        let session = publicRoute ? nil : current
+        if !publicRoute && session == nil {
+            await AuthService.shared.checkExpiration()
             throw APIError.unauthorized
         }
-
-        // 非 2xx → 服务器错误
-        guard (200...299).contains(httpResponse.statusCode) else {
-            throw APIError.serverError(statusCode: httpResponse.statusCode)
+        let request = try buildRequest(method: method, path: path, body: body, session: session)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await http.data(for: request)
+        } catch {
+            throw APIError.networkUnavailable
         }
-
-        // 解析统一响应体 { code, message, data }
-        let decoder = JSONDecoder()
-        guard let apiResp = try? decoder.decode(APIResponse<T>.self, from: data) else {
+        guard let response = response as? HTTPURLResponse else {
+            throw APIError.serverError(statusCode: 0)
+        }
+        // 【可靠性 03｜修正】先核对发起请求的会话。过时的 401 也不能退出新账号。
+        if let session {
+            guard session.id == sessionID else { throw APIError.unauthorized }
+            if response.statusCode == 401 {
+                await AuthService.shared.expire(sessionID: session.id)
+                throw APIError.unauthorized
+            }
+        }
+        guard (200...299).contains(response.statusCode) else {
+            throw APIError.serverError(statusCode: response.statusCode)
+        }
+        guard let envelope = try? JSONDecoder().decode(APIResponse<T>.self, from: data) else {
             throw APIError.decodeFailed
         }
-
-        // 业务错误码非 0
-        if apiResp.code != 0 {
-            throw APIError.businessError(code: apiResp.code, message: apiResp.message)
+        guard envelope.code == 0 else {
+            throw APIError.businessError(code: envelope.code, message: envelope.message)
         }
-
-        guard let result = apiResp.data else {
-            throw APIError.decodeFailed
-        }
+        guard let result = envelope.data else { throw APIError.decodeFailed }
         return result
     }
 
-    // MARK: - 便捷方法
-
     func get<T: Decodable>(_ path: String) async throws -> T {
-        try await request(method: "GET", path: path)
+        try await request(path: path)
     }
 
     func post<T: Decodable, B: Encodable>(_ path: String, body: B) async throws -> T {
@@ -159,30 +238,10 @@ final class APIClient {
         try await request(method: "DELETE", path: path)
     }
 
-    /// 健康检查：只验证 HTTP 200，不解析响应体
-    /// 注：/health 返回 JSON 对象，不能当 String 解析，改用原始 URLSession 只验状态码
     func healthCheck() async throws -> Bool {
-        guard let url = URL(string: "\(baseURL)/health") else {
-            throw APIError.invalidURL
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 3
-        let (_, response) = try await URLSession.shared.data(for: req)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            return false
-        }
-        return httpResponse.statusCode == 200
-    }
-}
-
-// MARK: - AnyEncodable
-/// 擦除 Encodable 的具体类型，使任意 Encodable 结构体可通过 URLRequest.httpBody 传递
-private struct AnyEncodable: Encodable {
-    private let _encode: (Encoder) throws -> Void
-    init(_ wrapped: any Encodable) {
-        _encode = { try wrapped.encode(to: $0) }
-    }
-    func encode(to encoder: Encoder) throws {
-        try _encode(encoder)
+        var request = try buildRequest(method: "GET", path: "/health")
+        request.timeoutInterval = 3
+        let (_, response) = try await http.data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode == 200
     }
 }

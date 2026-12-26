@@ -11,9 +11,9 @@ class DrugLookupResponse(BaseModel):
     aliases: list[str] = []
     common_dosage: str = ""
     common_unit: str = ""
-    is_prescription: bool
+    is_prescription: bool | None
     risk_tags: list[str] = []
-    from_database: str = "国家药品监督管理局 NMPA"
+    from_database: str = "内置映射"
 
 class ActiveDrug(BaseModel):
     drug_name: str

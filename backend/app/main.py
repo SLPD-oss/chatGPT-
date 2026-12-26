@@ -1,83 +1,58 @@
-"""
-FitQuant 后端 — FastAPI 主入口
-"""
-import sys
-import os
-
-# 确保 backend 目录在 Python 路径中
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+"""FitQuant 后端 — FastAPI 主入口。"""
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 
+from fastapi import Depends, FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from app import database
 from app.routers import auth, body, supplement, food, drug, workout, sync, meal, training, sleep, users
+from app.security import require_record_owner, require_session
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期管理：启动时尝试初始化数据库，关闭时释放连接"""
-    print("🌱 FitQuant 后端启动中...")
+    """【可靠性 03｜修正】初始化失败不发布假在线状态。"""
     try:
-        from app.database import init_db, close_db
-        await init_db()
-        print("✅ 数据库表初始化完成")
-    except Exception as e:
-        print(f"⚠️  数据库未连接，仅 mock 模式可用: {e}")
-    yield
-    try:
-        from app.database import close_db
-        await close_db()
-    except Exception:
-        pass
-    print("🌙 FitQuant 后端已关闭")
+        await database.init_db()
+        yield
+    finally:
+        await database.close_db()
 
 
-# ── 创建 FastAPI 应用 ──
-app = FastAPI(
-    title="FitQuant 后端 API",
-    description="量化补充 App 后端服务 — 提供认证、身体数据、补剂方案、食物识别、药品查询、训练分类、数据同步等 8 组 API",
-    version="1.0.0",
-    lifespan=lifespan,
-)
+app = FastAPI(title="FitQuant 后端 API", lifespan=lifespan)
 
-# ── CORS 跨域配置（允许 iOS 前端访问） ──
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# ── 健康检查 ──
+@app.exception_handler(SQLAlchemyError)
+async def storage_failure(request, exc):
+    return JSONResponse(status_code=503, content={"detail": "数据库暂不可用，请稍后重试"})
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_data(request, exc):
+    # 不向客户端回显口令、用药等请求原文。
+    return JSONResponse(status_code=422, content={"detail": "请求数据无效，请检查后重试"})
+
+
 @app.get("/health", tags=["系统"])
 async def health_check():
-    """服务健康检查"""
-    return {"status": "ok", "service": "FitQuant API", "version": "1.0.0"}
+    async with database.async_session_factory() as db:
+        await db.execute(text("SELECT 1"))
+    return {"status": "ok", "service": "FitQuant API"}
 
 
-# ── 注册路由 ──
+# 【可靠性 03｜修正】只有登录、注册和健康检查公开。原生客户端无需跨域通配许可。
+# 删除和退出在对应路由上单独声明依赖。读取、写入都按服务端会话验证账号归属。
 app.include_router(auth.router)
-app.include_router(body.router)
-app.include_router(supplement.router)
-app.include_router(food.router)
-app.include_router(drug.router)
-app.include_router(workout.router)
-app.include_router(sync.router)
-app.include_router(meal.router)
-app.include_router(training.router)
-app.include_router(sleep.router)
 app.include_router(users.router)
+for module in (body, sync, sleep):
+    app.include_router(module.router, dependencies=[Depends(require_record_owner)])
+for module in (meal, training, supplement, food, drug, workout):
+    app.include_router(module.router, dependencies=[Depends(require_session)])
 
 
-# ── 直接运行入口 ──
 if __name__ == "__main__":
     import uvicorn
-    print("=" * 50)
-    print("  FitQuant 后端服务")
-    print("  启动方式: uvicorn app.main:app --reload")
-    print("  本地地址: http://127.0.0.1:8000")
-    print("  API 文档: http://127.0.0.1:8000/docs")
-    print("=" * 50)
     uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=True)

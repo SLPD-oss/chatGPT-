@@ -1,15 +1,22 @@
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Literal
+
+# 【可靠性 03｜修正】只对完整成人资料估算，空档案或不支持的活动等级由接口拒绝。
+ACTIVITY_FACTORS = {
+    "久坐": 1.2, "轻度活动": 1.375, "中等活动": 1.55, "活跃": 1.725, "高强度": 1.9,
+    "sedentary": 1.2, "light": 1.375, "moderate": 1.55, "active": 1.725, "veryActive": 1.9,
+}
+
 
 class SupplementPlanRequest(BaseModel):
-    weight_kg: float = Field(..., description="体重（千克）", examples=[70.5])
-    height_cm: float = Field(..., description="身高（厘米）", examples=[170])
-    age: int = Field(..., description="年龄", examples=[25])
-    sex: str = Field(..., description="性别: male / female", examples=["male"])
-    body_fat_percent: float = Field(..., description="体脂率（%）", examples=[20.0])
-    activity_level: str = Field(..., description="活动水平", examples=["moderate"])
-    waist_cm: float = Field(..., description="腰围（厘米）", examples=[78])
-    neck_cm: float = Field(..., description="颈围（厘米）", examples=[38])
+    weight_kg: float = Field(..., gt=0, le=700, allow_inf_nan=False, description="体重（千克）", examples=[70.5])
+    height_cm: float = Field(..., gt=0, le=300, allow_inf_nan=False, description="身高（厘米）", examples=[170])
+    age: int = Field(..., ge=18, le=120, description="年龄", examples=[25])
+    sex: Literal["male", "female"] = Field(..., description="性别: male / female", examples=["male"])
+    body_fat_percent: float = Field(..., ge=0, le=100, allow_inf_nan=False, description="体脂率（%）", examples=[20.0])
+    activity_level: Literal["久坐", "轻度活动", "中等活动", "活跃", "高强度", "sedentary", "light", "moderate", "active", "veryActive"] = Field(..., description="活动水平", examples=["moderate"])
+    waist_cm: float = Field(..., ge=0, allow_inf_nan=False, description="腰围（厘米）", examples=[78])
+    neck_cm: float = Field(..., ge=0, allow_inf_nan=False, description="颈围（厘米）", examples=[38])
 
 class NutritionTargets(BaseModel):
     daily_kcal: float = Field(..., examples=[1500])

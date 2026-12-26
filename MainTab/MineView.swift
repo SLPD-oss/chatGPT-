@@ -89,10 +89,10 @@ struct MineView: View {
             } message: {
                 Text(deleteAccountError ?? "未知错误，请稍后重试。本地数据未清除，可重新尝试注销。")
             }
-            //【修复数据读取逻辑】每次进入页面从UserDefaults读取最新身体数据，同步绑定状态
+            //【修复数据读取逻辑】每次进入页面从账号存储读取最新身体数据，同步绑定状态
             .onAppear {
                 loadBodyDataFromStorage()
-                // 【体重追踪】进入页面时加载本地体重历史（无历史且当前有体重则自动补基线）
+                // 【体重追踪】进入页面时只读取已记录的测量
                 loadWeightHistory()
             }
             // 【体重追踪】更新体重输入弹窗
@@ -319,6 +319,17 @@ struct MineView: View {
             } else {
                 Text("还没有体重记录").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
             }
+            // 【可靠性 03｜修正】历史只描述各次测量，用户可明确选择将最近一次用于个人档案。
+            if bodyData.weightKg > 0 {
+                Text("计算使用档案体重 \(bodyData.weightKg, specifier: "%.1f") kg，补录或删除历史不会改变档案。")
+                    .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            }
+            if let last = recent.last, last.weightKg != bodyData.weightKg, last.date <= Date() {
+                Button("将最近测量用于档案") {
+                    bodyData.weightKg = last.weightKg
+                    BodyDataRepository.saveAndSync(bodyData)
+                }
+            }
             Button {
                 weightInputText = bodyData.weightKg > 0 ? String(format: "%.1f", bodyData.weightKg) : ""
                 showWeightUpdate = true
@@ -382,15 +393,9 @@ struct MineView: View {
     }
 
     // MARK: - 加载体重历史（onAppear 调用）
-    // 【本次更新】进入页面时读取本地体重历史；
-    // 若从未记录过且当前有有效体重，则自动补一条作为基线，保证图表可用
+    // 【可靠性 03｜修正】不再将档案值伪造成今天的测量，删除最后一条不会自动补回。
     private func loadWeightHistory() {
-        var records = WeightHistoryStore.load()
-        if records.isEmpty && bodyData.weightKg > 0 {
-            WeightHistoryStore.add(weightKg: bodyData.weightKg)
-            records = WeightHistoryStore.load()
-        }
-        weightHistory = records
+        weightHistory = WeightHistoryStore.load()
     }
 
     // MARK: - 【本次更新｜深色模式】外观设置区块
@@ -464,11 +469,11 @@ struct MineView: View {
         agreedApplePolicyVersion = ""
         firstOpenFlag = true
         //【新增代码】同步清空登录状态，确保下次启动完整走「协议→登录页」流程
-        // 远期云端账号兼容：可在此处追加调用云端登出接口，本地重置逻辑无需改动
+        // 【可靠性 03｜修正】先捕获本次令牌撤销会话，再清理本机登录态。
         isUserLogined = false
         // 【网络层对接】清除后端登录的用户信息
+        AuthService.shared.logout()
         LoginUserStorage.clear()
-        APIClient.shared.clearToken()
         GlobalViewManager.shared.resetToDefaults()
         // 【方案A】登出后切换账号上下文（userId 已清除）：
         // 内存单例回退到未登录状态（读取原始 key），待新账号登录后重建
@@ -502,42 +507,33 @@ struct MineView: View {
     // MARK: - 【注销账号】Delete Account Action
     // 流程：调 DELETE /api/auth/user/{user_id} → 成功则清理本地账号数据并重置协议/登录态；
     //       失败则提示错误，本地数据保留可重试。
+    // 【可靠性 03｜修正】仅服务端明确确认同一会话的注销后，才清除本地记录。
     private func performDeleteAccount() {
-        guard let uid = LoginUserStorage.userId, !uid.isEmpty else {
-            // 未登录兜底：直接走本地清理（无云端数据可删）
-            finishDeleteAccountLocally()
+        guard let uid = LoginUserStorage.userId, !uid.isEmpty, let session = APIClient.shared.sessionID else {
+            deleteAccountError = "请重新登录后再注销，当前未清理数据。"
             return
         }
         isDeletingAccount = true
-        Task {
+        Task { @MainActor in
+            defer { isDeletingAccount = false }
             do {
-                let _: DeleteAccountResult = try await APIClient.shared.delete("/api/auth/user/\(uid)")
-                await MainActor.run {
-                    isDeletingAccount = false
-                    finishDeleteAccountLocally()
+                let result: DeleteAccountResult = try await APIClient.shared.delete("/api/auth/user/\(uid)")
+                guard session == APIClient.shared.sessionID, uid == LoginUserStorage.userId else { return }
+                guard result.deleted == true else {
+                    deleteAccountError = "服务器尚未确认注销，本地记录已保留。"
+                    return
                 }
-            } catch let error as APIError {
-                await MainActor.run {
-                    isDeletingAccount = false
-                    if case .businessError(let code, _) = error, code == 1002 {
-                        // 账号不存在（如 mock 登录用户）：云端无数据可删，视为注销完成，本地清理
-                        finishDeleteAccountLocally()
-                    } else {
-                        deleteAccountError = error.localizedDescription
-                    }
-                }
+                finishDeleteAccountLocally()
             } catch {
-                await MainActor.run {
-                    isDeletingAccount = false
-                    deleteAccountError = error.localizedDescription
-                }
+                guard session == APIClient.shared.sessionID else { return }
+                deleteAccountError = "未收到注销确认，已保留本地数据。请核实网络和账号状态。"
             }
         }
     }
 
     /// 云端删除成功后：清理本地账号数据 + 重置协议与登录态（复用登出清理逻辑）
     private func finishDeleteAccountLocally() {
-        // 1. 清理当前账号全部本地数据（业务 key + legacy + 样例标记，不可恢复）
+        // 1. 清理本账号的受保护文件与偏好设置，不碰其他账号
         AccountScopedStore.removeCurrentAccountData()
         // 2. 重置协议标记，强制重走「合规→登录」流程（与登出一致）
         agreedLocalLaw = false

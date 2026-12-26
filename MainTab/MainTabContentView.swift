@@ -4,7 +4,9 @@ import SwiftUI
 // 【UI 01｜更新】保留原生五栏与标签顺序，选中项和内容操作使用同一主题色。
 
 struct MainTabContentView: View {
-    @State private var bodyData = BodyDataModel()
+    // 【可靠性 03｜修正】本地记录先显示，云端只能补入更晚且同账号的数据。
+    @State private var localError = false
+    @State private var bodyData = BodyDataRepository.load()
     @State private var selectedTab: Int = 0
     // 【UI 02｜更新】摘要与训练共用同一份界面状态，训练页合并、添加或删除记录后刷新圆环。
     // 首屏只读原有本地仓库，不为摘要新发训练请求。
@@ -54,19 +56,42 @@ struct MainTabContentView: View {
                 .tag(4)
         }
         .tint(AppleGlassStyle.accent)
+        .onReceive(NotificationCenter.default.publisher(for: AccountScopedStore.storageError)) { _ in
+            localError = true
+        }
+        .alert("本机记录读写失败", isPresented: $localError) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text("请检查设备空间与解锁状态。最近的修改可能尚未保存。") }
         // 【UI 02｜修正】跨日或回到前台时更新统计日期，不改写历史记录及饮水总量。
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            GlobalCreatineManager.shared.reloadForCurrentAccount()
             day = Calendar.current.startOfDay(for: Date())
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { day = Calendar.current.startOfDay(for: Date()) }
+            if phase == .active {
+                GlobalCreatineManager.shared.reloadForCurrentAccount()
+                day = Calendar.current.startOfDay(for: Date())
+                Task { await BodyDataRepository.retryPending() }
+            }
         }
         // 【网络层对接】页面出现时从后端加载最新身体数据
         .task {
-            guard !didLoadBodyFromAPI, let uid = LoginUserStorage.userId, !uid.isEmpty else { return }
+            // 【可靠性 03｜修正】先重试本机档案，查询发出时记录会话和版本，避免回写过期数据。
+            guard !didLoadBodyFromAPI, let uid = LoginUserStorage.userId, !uid.isEmpty,
+                  let session = APIClient.shared.sessionID else { return }
+            await BodyDataRepository.retryPending()
+            guard !Task.isCancelled, session == APIClient.shared.sessionID,
+                  LoginUserStorage.userId == uid, !BodyDataRepository.pending else { return }
+            let version = BodyDataRepository.modified
             do {
                 let resp: BodyLatestResponse = try await APIClient.shared.get("/api/body/latest?user_id=\(uid)")
-                if let h = resp.height_cm, let w = resp.weight_kg, h > 0 {
+                guard !Task.isCancelled, session == APIClient.shared.sessionID, LoginUserStorage.userId == uid,
+                      !BodyDataRepository.pending, version == BodyDataRepository.modified,
+                      let raw = resp.recorded_at else { return }
+                let precise = ISO8601DateFormatter()
+                precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                guard let measured = precise.date(from: raw) ?? ISO8601DateFormatter().date(from: raw) else { return }
+                if let h = resp.height_cm, let w = resp.weight_kg, h > 0, w > 0 {
                     var model = BodyDataModel()
                     model.heightCm = h
                     model.weightKg = w
@@ -78,14 +103,14 @@ struct MainTabContentView: View {
                     model.chestCm = resp.chest_cm ?? 0
                     model.bodyFatPercent = resp.body_fat_percent ?? 0
                     if let al = resp.activity_level { model.activityLevel = ActivityLevel(rawValue: al) ?? .sedentary }
+                    guard BodyDataRepository.acceptRemote(model, measuredAt: measured) else { return }
                     bodyData = model
-                    BodyDataRepository.save(model)
                     didLoadBodyFromAPI = true
                     print("[MainTab] 从后端加载身体数据成功")
                 }
             } catch {
                 print("[MainTab] 后端加载身体数据失败: \(error.localizedDescription)，使用本地数据")
-                // 尝试从本地 UserDefaults 加载已保存的数据
+                guard session == APIClient.shared.sessionID, LoginUserStorage.userId == uid else { return }
                 let local = BodyDataRepository.load()
                 if local.heightCm > 0 || local.weightKg > 0 {
                     bodyData = local

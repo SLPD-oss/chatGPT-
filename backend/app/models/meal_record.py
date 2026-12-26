@@ -1,7 +1,7 @@
 """
 饮食记录表 ORM 模型
 """
-from sqlalchemy import Column, String, Float, DateTime, func
+from sqlalchemy import Column, String, Float, DateTime, JSON, func
 from sqlalchemy.dialects.mysql import CHAR
 import uuid
 from app.database import Base
@@ -19,5 +19,7 @@ class MealRecord(Base):
     carbs_g = Column(Float, default=0)
     fiber_g = Column(Float, default=0)
     kcal = Column(Float, default=0)
+    # 【可靠性 03｜修正】保留随餐饮水、其他营养素、份量、时区与来源。
+    details = Column(JSON(none_as_null=True), nullable=True)
     recorded_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, server_default=func.now())

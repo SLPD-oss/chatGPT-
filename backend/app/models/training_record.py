@@ -1,7 +1,7 @@
 """
 训练记录表 ORM 模型
 """
-from sqlalchemy import Column, String, Float, Integer, DateTime, func
+from sqlalchemy import Column, JSON, String, Float, Integer, DateTime, func
 from sqlalchemy.dialects.mysql import CHAR
 import uuid
 from app.database import Base
@@ -21,3 +21,4 @@ class TrainingRecord(Base):
     estimated_kcal = Column(Float, default=0)
     recorded_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, server_default=func.now())
+    details = Column(JSON, nullable=True)

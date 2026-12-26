@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - LoginAuthView
 // 首次启动专属登录注册页面，对接后端 MySQL 认证
-// 【UI 01｜更新】前置手机登录，明确标注演示入口；网络和认证仍走原有服务。
+// 【可靠性 03｜修正】只允许后端确认的会话进入个人主页，移除三方模拟登录入口。
 
 struct LoginAuthView: View {
     // 登录成功回调 → 标记已登录并跳转主页
@@ -16,9 +16,8 @@ struct LoginAuthView: View {
     @FocusState private var focusedField: Field?
     private enum Field { case phone, password }
 
-    // 三方登录模拟弹窗
-    @State private var showThirdPartyAlert: Bool = false
-    @State private var thirdPartyTitle: String = ""
+    @AppStorage("fitquant.session.expired") private var sessionExpired = false
+    @State private var registrationComplete = false
 
     // 【注册流程】注册页面弹窗控制
     @State private var showRegisterSheet: Bool = false
@@ -49,6 +48,10 @@ struct LoginAuthView: View {
                         .font(.subheadline).foregroundStyle(.white.opacity(0.86))
                 }
                 .fitHero()
+                if sessionExpired {
+                    Label("登录已失效，请重新登录。", systemImage: "lock.shield")
+                        .font(.subheadline).foregroundStyle(AppleGlassStyle.amber)
+                }
                 accountLoginSection
                 HStack {
                     Spacer()
@@ -59,13 +62,6 @@ struct LoginAuthView: View {
                 }
                 .font(.subheadline)
                 Divider()
-                Text("其他登录方式 · 仅限演示")
-                    .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 86), spacing: 12)], spacing: 10) {
-                    thirdPartyButton(icon: "message.fill", title: "微信", platform: "微信")
-                    thirdPartyButton(icon: "bird.fill", title: "QQ", platform: "QQ")
-                    thirdPartyButton(icon: "apple.logo", title: "Apple", platform: "Apple ID")
-                }
                 backendStatusBar
             }
             .disabled(signingIn)
@@ -73,25 +69,31 @@ struct LoginAuthView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(AppleGlassStyle.groupedBackground)
-        // 三方登录模拟授权弹窗
-        .sheet(isPresented: $showThirdPartyAlert) {
-            thirdPartyMockAlert
-        }
-        // 【注册流程】注册页面弹窗
-        .sheet(isPresented: $showRegisterSheet) {
+        // 【可靠性 03｜修正】认证成功后再进入身体资料引导，避免固定延迟造成弹窗冲突。
+        .sheet(isPresented: $showRegisterSheet, onDismiss: {
+            if registrationComplete {
+                registrationComplete = false
+                showMotivationGuide = true
+            }
+        }) {
             RegisterView(onRegisterSuccess: {
+                registrationComplete = true
                 showRegisterSheet = false
-                // 注册成功后跳转励志引导页（新用户首次引导）
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    showMotivationGuide = true
-                }
             })
         }
-        // 【注册流程】励志引导页 — 新用户注册成功后跳转
         .sheet(isPresented: $showMotivationGuide) {
             MotivationGuideView(onReady: {
-                onLoginSuccess()
+                showMotivationGuide = false
+                if APIClient.shared.isLoggedIn {
+                    onLoginSuccess()
+                } else {
+                    sessionExpired = true
+                }
             })
+            .interactiveDismissDisabled()
+        }
+        .onChange(of: sessionExpired) { _, expired in
+            if expired { showMotivationGuide = false }
         }
         // 【网络层对接】登录失败弹窗提示
         .alert("登录失败", isPresented: $showLoginError) {
@@ -138,40 +140,6 @@ struct LoginAuthView: View {
         .fitCard()
     }
 
-    private func thirdPartyButton(icon: String, title: String, platform: String) -> some View {
-        Button {
-            thirdPartyTitle = platform
-            showThirdPartyAlert = true
-        } label: {
-            Label(title, systemImage: icon)
-                .font(.subheadline.weight(.medium))
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(AppleGlassStyle.background, in: RoundedRectangle(cornerRadius: 14))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(title) 登录演示")
-    }
-
-    private var thirdPartyMockAlert: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("\(thirdPartyTitle) 登录演示").font(.title2.bold())
-                Text("本次体验使用本地模拟登录，不会请求你的 \(thirdPartyTitle) 账号授权。")
-                    .foregroundStyle(AppleGlassStyle.textSecondary)
-                Button("进入演示") {
-                    showThirdPartyAlert = false
-                    onLoginSuccess()
-                }
-                .buttonStyle(FitPrimaryButtonStyle())
-                Button("取消") { showThirdPartyAlert = false }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .fitPage()
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-
     @ViewBuilder
     private var backendStatusBar: some View {
         switch backendStatus {
@@ -181,7 +149,7 @@ struct LoginAuthView: View {
             Label("服务已连接", systemImage: "checkmark.circle")
                 .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
         case .disconnected:
-            Label("暂时无法连接服务，当前仅可本地演示。", systemImage: "wifi.slash")
+            Label("暂时无法连接服务，请检查网络后重试。", systemImage: "wifi.slash")
                 .font(.footnote).foregroundStyle(AppleGlassStyle.amber)
         }
     }
@@ -189,7 +157,6 @@ struct LoginAuthView: View {
     // MARK: - 登录逻辑函数
 
     /// 账号密码登录：调用后端 API 验证
-    /// 后端不可用时降级到本地模拟登录
     private func performAccountLogin() {
         guard !account.isEmpty, !password.isEmpty, !signingIn else { return }
         focusedField = nil
@@ -244,7 +211,7 @@ struct RegisterView: View {
                         if !confirmPassword.isEmpty && password != confirmPassword {
                             Text("两次输入的密码不一致").font(.footnote).foregroundStyle(.red)
                         }
-                        TextField("昵称（选填）", text: $nickname).textContentType(.nickname).fitField()
+                        TextField("昵称（选填，最多 50 字）", text: $nickname).textContentType(.nickname).fitField()
                         Button(registering ? "注册中…" : "注册账号") { performRegister() }
                             .buttonStyle(FitPrimaryButtonStyle())
                             .disabled(!canRegister)
@@ -252,7 +219,7 @@ struct RegisterView: View {
                     .fitCard()
                     .disabled(registering)
                     Button("已有账号，返回登录") { dismiss() }.disabled(registering)
-                    ComplianceText(text: "注册即表示同意服务条款和隐私政策，数据将加密存储在云端服务器。")
+                    ComplianceText(text: "注册时将提交手机号、密码和选填昵称，服务端仅保存密码的加盐摘要。")
                 }
                 .fitPage()
             }
@@ -276,7 +243,7 @@ struct RegisterView: View {
     /// 表单是否可提交
     private var canRegister: Bool {
         phone.count == 11
-            && password.count >= 6
+            && password.count >= 6 && password.count <= 1024 && nickname.count <= 50
             && confirmPassword == password
     }
 

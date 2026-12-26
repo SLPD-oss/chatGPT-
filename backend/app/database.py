@@ -1,22 +1,16 @@
 """
 异步 MySQL 数据库连接与会话管理
 """
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+import os
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 
-# ── 数据库连接配置 ──
-# 首次使用前请先创建 MySQL 数据库 fitquant_db
-# 可通过环境变量 MYSQL_URL 覆盖
-MYSQL_USER = "root"
-MYSQL_PASSWORD = ""
-MYSQL_HOST = "127.0.0.1"
-MYSQL_PORT = 3306
-MYSQL_DATABASE = "fitquant_db"
-
-DATABASE_URL = f"mysql+aiomysql://{MYSQL_USER}:{MYSQL_PASSWORD}@{MYSQL_HOST}:{MYSQL_PORT}/{MYSQL_DATABASE}?charset=utf8mb4"
-
-engine = create_async_engine(DATABASE_URL, echo=False, pool_size=5, max_overflow=10)
-async_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+# 【可靠性 03｜修正】部署从环境变量注入专用数据库账号，不再默认连接管理员。
+DATABASE_URL = os.environ.get(
+    "MYSQL_URL", "mysql+aiomysql://fitquant@127.0.0.1:3306/fitquant_db?charset=utf8mb4"
+)
+engine = create_async_engine(DATABASE_URL, pool_pre_ping=True, hide_parameters=True)
+async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
 
 class Base(DeclarativeBase):

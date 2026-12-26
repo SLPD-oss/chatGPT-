@@ -17,16 +17,13 @@ struct DietView: View {
     private var mealRecordsStorageKey: String {
         AccountScopedStore.scopedKey("saved_mealRecords_v2")
     }
-    // 【本次修复｜饮水联动】全天饮水量共享 Key（账号作用域）：
-    // 饮食页录入时写入，补剂页读取，两页「已摄入饮水量」保持一致
-    private var dailyWaterIntakeKey: String {
-        AccountScopedStore.scopedKey("dailyWaterIntake_v1")
-    }
-    // 【本次修复｜热量缺口健康语义】当日摄入热量共享 Key（账号作用域）：
-    // 饮食页保存时写入「今日摄入总热量」，补剂页读取用于计算「实际净缺口」（扣摄入）
-    private var dailyKcalIntakeKey: String {
-        AccountScopedStore.scopedKey("dailyKcalIntake_v1")
-    }
+    // 【可靠性 03｜修正】记录变更版本。旧响应只确认自己发出的操作，不清空后续队列。
+    private var pendingVersionKey: String { AccountScopedStore.scopedKey("mealSyncPending_v1") }
+    @State private var syncMessage: String?
+    @State private var loadedSession: String?
+    @State private var isSyncing = false
+    @State private var mealRevision = UUID()
+    @State private var cannotDecode = false
     @State private var selectedMealType: MealType? = nil
     // 【本次新增｜饮食记录删除】长按删除的状态：目标记录 + 二次确认弹窗控制
     @State private var pendingDeleteMeal: MealRecordModel? = nil
@@ -60,25 +57,17 @@ struct DietView: View {
     @State private var showingNutrition = false
     @State private var confirmDailyEntry = false
     @FocusState private var editingField: String?
-    @State private var kcal: Double = 0
     @State private var servingAmount: Double = 1
     @State private var servingUnit: String = "份"
 
-    // 新增：相机识别相关状态
-    @State private var showCameraSheet: Bool = false
-    @State private var showRecognitionComplianceAlert: Bool = false
-    @State private var recognitionFoodName: String = ""
-    @State private var pendingRecognitionNotice = false
-
-    // 【饮食页面新增钠摄入指标】钠摄入追踪
-    @State private var sodiumTotalMg: Double = 0
-    // 【饮食页面新增咖啡因摄入指标】咖啡因摄入追踪 + 咖啡ml输入
-    @State private var caffeineTotalMg: Double = 0
+    // 【可靠性 03｜修正】仅在用户确认预览份量后覆盖当前餐次选中的项目。
+    @State private var showLookup = false
+    @State private var recognitionSource: String?
     @State private var coffeeMlInput: Double = 0
-    // 【录入面板新增饮水量调节控件 + 顶部卡片】饮水L总摄入追踪（录入变量已拆分至editingWater）
-    @State private var waterTotalL: Double = 0
-    // 【录入面板新增添加糖(g)调节控件 + 顶部卡片】添加糖g总摄入追踪（录入变量已拆分至editingSugar）
-    @State private var addedSugarTotalG: Double = 0
+
+    private var sodiumTotalMg: Double { todayMeals.reduce(0) { $0 + ($1.details?.sodium_mg ?? 0) } }
+    private var caffeineTotalMg: Double { todayMeals.reduce(0) { $0 + ($1.details?.caffeine_mg ?? 0) } }
+    private var addedSugarTotalG: Double { todayMeals.reduce(0) { $0 + ($1.details?.added_sugar_g ?? 0) } }
     // WHO循证标准：每日添加糖上限25g（约6茶匙）
     private let addedSugarDailyMaxG: Double = 25
 
@@ -93,9 +82,9 @@ struct DietView: View {
         return mealRecords.filter { calendar.isDate($0.createdAt, inSameDayAs: day) }
     }
 
-    // 【解耦改动】NutritionTargets.loadFromStorage() → NutritionTargetsRepository.load()
+    // 【可靠性 03｜修正】身体档案变化后即时重算，不显示旧档案的缓存目标。
     private var nutritionTargets: NutritionTargets? {
-        NutritionTargetsRepository.load()
+        PhysiologyCalcTool.targets(for: bodyData)
     }
 
     var body: some View {
@@ -110,6 +99,19 @@ struct DietView: View {
                         Label("记录食物", systemImage: "plus")
                     }
                     .buttonStyle(FitPrimaryButtonStyle())
+                    if let syncMessage {
+                        Text(syncMessage).font(.footnote).foregroundStyle(.secondary)
+                        if !isSyncing && !cannotDecode {
+                            Button("重试同步") {
+                                Task {
+                                    if UserDefaults.standard.string(forKey: pendingVersionKey) != nil || !loadMealPendingDeletes().isEmpty {
+                                        await syncToBackend()
+                                    }
+                                    await loadMealsFromAPI()
+                                }
+                            }
+                        }
+                    }
                     mealLogList
                     bottomDisclaimer
                 }
@@ -121,29 +123,28 @@ struct DietView: View {
             .alert("营养目标", isPresented: $showingNutrition) {
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("今日摄入只汇总今天的饮食记录，图表按录入时间分组。目标优先使用已保存的营养方案，缺少方案时根据身体数据估算。餐次筛选只影响下方记录。")
+                Text("今日摄入只汇总今天的饮食记录，图表按录入时间分组。目标按身体档案与活动水平估算，资料不全或无法得到一致方案时暂不显示。餐次筛选只影响下方记录。")
             }
             .sensoryFeedback(.success, trigger: entryFeedback)
             .sheet(isPresented: $showingEntry) { entrySheet }
-            .onAppear {
-                // 【网络层对接】从本地持久化加载饮食记录
-                if let data = UserDefaults.standard.data(forKey: mealRecordsStorageKey),
-                   let saved = try? JSONDecoder().decode([MealRecordModel].self, from: data) {
-                    mealRecords = saved
+            // 【可靠性 03｜修正】重入页面、跨日或系统时区改变时，重新按当天范围获取。
+            .task(id: day) {
+                coffeeMlInput = 0
+                loadedSession = APIClient.shared.sessionID
+                loadLocalMeals()
+                guard !cannotDecode else { return }
+                if UserDefaults.standard.string(forKey: pendingVersionKey) != nil || !loadMealPendingDeletes().isEmpty {
+                    await syncToBackend()
                 }
-                // 【本次修复｜饮水联动】进入页面时从共享 key 加载全天饮水量（与补剂页保持一致）
-                waterTotalL = loadDailyWaterIntake()
-                // 【网络层对接】从后端加载今日饮食记录
-                Task {
-                    await loadMealsFromAPI()
-                }
+                guard !Task.isCancelled else { return }
+                await loadMealsFromAPI()
             }
             // 【本次新增｜饮食记录删除】长按删除二次确认弹窗
             .alert("删除这条饮食记录？", isPresented: Binding(
                 get: { pendingDeleteMeal != nil },
                 set: { if !$0 { pendingDeleteMeal = nil } }
             )) {
-                Button("删除", role: .destructive) { confirmDeleteMeal() }
+                Button("删除", role: .destructive) { confirmDeleteMeal() }.disabled(cannotDecode)
                 Button("取消", role: .cancel) { pendingDeleteMeal = nil }
             } message: {
                 Text("删除后该记录将从饮食列表与热量统计中移除，此操作不可撤销。")
@@ -151,24 +152,39 @@ struct DietView: View {
         }
     }
 
-    // MARK: - 【本次修复｜饮水联动】全天饮水量共享读写
-    // 饮食页录入后写入共享 key，补剂页 onAppear 读取，两页「已摄入饮水量」保持一致
-    private func persistDailyWaterIntake() {
-        UserDefaults.standard.set(waterTotalL, forKey: dailyWaterIntakeKey)
-    }
-
-    private func loadDailyWaterIntake() -> Double {
-        UserDefaults.standard.double(forKey: dailyWaterIntakeKey)
-    }
-
-    // MARK: - 【本次修复｜热量缺口健康语义】当日摄入热量共享读写
-    // 计算「今天录入的全部饮食记录」总热量并写入共享 key（补剂页读取）
-    private func persistTodayKcalIntake() {
-        let todayRecords = mealRecords.filter {
-            Calendar.current.isDateInToday($0.createdAt)
+    // 【可靠性 03｜修正】不能解码时保留原文件，避免新记录覆盖尚未恢复的历史。
+    private func loadLocalMeals() {
+        if let data = AccountScopedStore.data(forKey: mealRecordsStorageKey) {
+            guard let saved = try? JSONDecoder().decode([MealRecordModel].self, from: data) else {
+                mealRecords = []
+                cannotDecode = true
+                syncMessage = "本机饮食数据暂时无法读取，已暂停写入以保留原记录。"
+                return
+            }
+            mealRecords = saved
+        } else {
+            mealRecords = []
         }
-        let todayKcal = todayRecords.reduce(0) { $0 + $1.kcal }
-        UserDefaults.standard.set(todayKcal, forKey: dailyKcalIntakeKey)
+        if let data = AccountScopedStore.data(forKey: mealPendingDeletesKey),
+           (try? JSONDecoder().decode([MealRecordModel].self, from: data)) == nil {
+            cannotDecode = true
+            syncMessage = "本机待删除队列无法读取，已暂停写入以保留原记录。"
+            return
+        }
+        cannotDecode = false
+        creatineManager.refreshMeals(mealRecords)
+    }
+
+    // 【可靠性 03｜修正】先持久化，再更新列表与当日统计。失败时保留草稿和原列表。
+    @discardableResult
+    private func persistMeals(_ records: [MealRecordModel]) -> Bool {
+        guard let session = loadedSession, session == APIClient.shared.sessionID, !cannotDecode,
+              let data = try? JSONEncoder().encode(records),
+              AccountScopedStore.set(data, forKey: mealRecordsStorageKey) else { return false }
+        mealRecords = records
+        mealRevision = UUID()
+        creatineManager.refreshMeals(records)
+        return true
     }
 
     // 【UI 02｜更新】橙色柱图反映各小时记录的摄入，三种营养素的目标和估算规则保持不变。
@@ -176,7 +192,7 @@ struct DietView: View {
         let meals = todayMeals
         let totals = MacroSummary.from(meals)
         let targets = nutritionTargets
-        let kcal = targets?.dailyKcal ?? (bodyData.heightCm > 0 && bodyData.weightKg > 0 ? bodyData.bmr * 1.55 : 0)
+        let kcal = targets?.dailyKcal ?? 0
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("今日摄入").font(.title3.bold()).accessibilityAddTraits(.isHeader)
@@ -192,7 +208,7 @@ struct DietView: View {
                 Text("\(totals.totalKcal > kcal ? "超出" : "剩余") \(abs(kcal - totals.totalKcal), specifier: "%.0f") 千卡")
                     .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
             } else {
-                Text("录入身体数据后可查看热量目标").font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+                Text("当前档案暂时无法估算热量目标").font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
             }
             if totals.totalKcal > 0 {
                 FitHourlyEnergy(hours: FitHourlyEnergy.buckets(meals.map { ($0.createdAt, $0.kcal) }),
@@ -203,9 +219,9 @@ struct DietView: View {
             }
             let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: textSize.isAccessibilitySize ? 1 : 3)
             LazyVGrid(columns: columns, spacing: 16) {
-                macro("蛋白质", totals.totalProtein, targets?.proteinG ?? bodyData.weightKg * 2, AppleGlassStyle.move)
-                macro("脂肪", totals.totalFat, targets?.fatG ?? bodyData.weightKg, AppleGlassStyle.accent)
-                macro("碳水", totals.totalCarbs, targets?.carbsG ?? bodyData.weightKg * 4, AppleGlassStyle.water)
+                macro("蛋白质", totals.totalProtein, targets?.proteinG ?? 0, AppleGlassStyle.move)
+                macro("脂肪", totals.totalFat, targets?.fatG ?? 0, AppleGlassStyle.accent)
+                macro("碳水", totals.totalCarbs, targets?.carbsG ?? 0, AppleGlassStyle.water)
             }
             DisclosureGroup {
                 nutrientDetails(fiber: totals.totalFiber, fiberTarget: targets?.fiberG ?? 25)
@@ -238,9 +254,9 @@ struct DietView: View {
             nutrientLine("膳食纤维", fiber, fiberTarget, "g")
             nutrientLine("钠", sodiumTotalMg, PhysiologyCalcTool.sodiumDailyMaxMg, "mg", limit: true)
             nutrientLine("添加糖", addedSugarTotalG, addedSugarDailyMaxG, "g", limit: true)
-            nutrientLine("饮水", waterTotalL, creatineManager.waterTargetLiters, "L")
+            nutrientLine("饮水", creatineManager.waterTotalLiters, creatineManager.waterTargetLiters, "L")
             Text(creatineManager.waterDescText).font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
-            nutrientLine("咖啡因", caffeineTotalMg + coffee, PhysiologyCalcTool.caffeineDailyMaxMg, "mg", limit: true)
+            nutrientLine("咖啡因", caffeineTotalMg, PhysiologyCalcTool.caffeineDailyMaxMg, "mg", limit: true)
             HStack {
                 Text("咖啡").font(.subheadline)
                 TextField("0", value: $coffeeMlInput, format: .number)
@@ -248,10 +264,9 @@ struct DietView: View {
                     .fitField().accessibilityLabel("咖啡毫升数")
                 Text("mL")
             }
-            Text("折合约 \(coffee, specifier: "%.0f") mg 咖啡因")
+            Text("折合约 \(coffee, specifier: "%.0f") mg 咖啡因，仅供换算。")
                 .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
-            // 【UI 01｜修正】这三项沿用现有的界面临时累计值，不将其表述为可跨设备恢复的历史数据。
-            Text("钠、添加糖和咖啡因仅累计本次使用中录入的数值。")
+            Text("请在餐食内录入咖啡因。钠、添加糖、随餐饮水和咖啡因按当日明细汇总，旧记录未填部分不计。")
                 .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
         }
         .padding(.top, 8)
@@ -310,38 +325,44 @@ struct DietView: View {
                     Button("完成") { editingField = nil }
                 }
             }
-            // 【UI 01｜修正】等相机演示面板完全关闭再显示估算告知，避免按固定延迟连续弹窗。
-            .sheet(isPresented: $showCameraSheet, onDismiss: {
-                if pendingRecognitionNotice {
-                    pendingRecognitionNotice = false
-                    showRecognitionComplianceAlert = true
+            // 【可靠性 03｜修正】取消、超时、无匹配均不改变原草稿。
+            .sheet(isPresented: $showLookup) {
+                FoodLookupSheet(name: foodName) { grams, values, selected in
+                    if selected.contains(.protein) { editingProtein = values.protein_g * grams / 100 }
+                    if selected.contains(.fat) { editingFat = values.fat_g * grams / 100 }
+                    if selected.contains(.carbs) { editingCarbs = values.carbs_g * grams / 100 }
+                    if selected.contains(.fiber) { editingFiber = values.fiber_g * grams / 100 }
+                    if selected.contains(.sodium) { editingSodium = values.sodium_mg * grams / 100 }
+                    servingAmount = grams
+                    servingUnit = "g"
+                    recognitionSource = "name_example"
                 }
-            }) { cameraPlaceholderView }
-            .sheet(isPresented: $showRecognitionComplianceAlert) { recognitionCompliancePopover }
+            }
             .confirmationDialog("汇总四餐草稿？", isPresented: $confirmDailyEntry, titleVisibility: .visible) {
                 Button("汇总并记录") {
-                    quickAddToDailyTotal()
+                    guard quickAddToDailyTotal() else { return }
                     entryFeedback += 1
                     selectedMealType = nil
                     showingEntry = false
                 }
             } message: {
-                Text("将四餐草稿合并为一条加餐记录，原草稿保留。重复提交会重复计入。")
+                Text("将四餐草稿合并为一条加餐记录，完成后清空这四份草稿。")
             }
         }
     }
 
     private var foodEntryCard: some View {
         VStack(spacing: 14) {
-            // 食物名称 + 相机按钮
+            // 【可靠性 03｜修正】仅查询内置名称示例，不请求相机权限。
             HStack(spacing: AppleGlassStyle.spacingSM) {
                 TextField("食物名称", text: $foodName)
                     .focused($editingField, equals: "食物名称")
                     .fitField()
-                FitIconButton(title: "拍照识别食物（演示）", icon: "camera.fill") {
+                FitIconButton(title: "按名称查营养示例", icon: "magnifyingglass") {
                     editingField = nil
-                    showCameraSheet = true
+                    showLookup = true
                 }
+                .disabled(foodName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
             // 餐次分段选择（中文标签）—【删除餐次栏补剂Tab标签】移除补剂选项
@@ -357,8 +378,7 @@ struct DietView: View {
                 loadEditingNutrients()
             }
 
-            // AI识别合规声明（常驻提示）
-            Text("AI识别营养数值为模型估算，无法保证100%精准，仅供日常饮食记录参考")
+            Text("可按名称查询营养示例，结果需自行核对。碳水含添加糖，不含单列的膳食纤维。")
                 .font(.caption2)
                 .foregroundColor(AppleGlassStyle.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -377,10 +397,12 @@ struct DietView: View {
             }
             .fitCard()
 
-            // 热量只读展示（自动计算，禁止手动编辑）
-            // 热量经典换算公式：蛋白质×4 + 脂肪×9 + 碳水×4 + 膳食纤维×2 + 糖×4
-            // 【拆分四餐独立数据｜改动：热量计算使用当前餐次editing变量，仅展示当前选中餐的即时热量】
-            let autoKcal = editingProtein * 4 + editingFat * 9 + editingCarbs * 4 + editingFiber * 2 + editingSugar * 4
+            // 【可靠性 03｜修正】不再将已包含在碳水内的添加糖计算两次。
+            let autoKcal = PhysiologyCalcTool.foodEnergy(protein: editingProtein, fat: editingFat,
+                                                        carbs: editingCarbs, fiber: editingFiber)
+            if !draft.isValid {
+                Text("请输入有效的非负数，添加糖不能超过碳水。").font(.footnote).foregroundStyle(.red)
+            }
             HStack {
                 Image(systemName: "flame.fill").font(.body).foregroundColor(AppleGlassStyle.accent)
                 Text("热量（自动计算）")
@@ -400,28 +422,14 @@ struct DietView: View {
                     proteinGrams: editingProtein, fatGrams: editingFat, carbsGrams: editingCarbs,
                     dietaryFiber: editingFiber > 0 ? editingFiber : nil,
                     kcal: autoKcal, servingAmount: servingAmount, servingUnit: servingUnit,
-                    recognitionSource: nil, createdAt: Date()
+                    recognitionSource: recognitionSource, createdAt: Date(),
+                    details: MealDetails(water_l: editingWater, sodium_mg: editingSodium,
+                                         caffeine_mg: editingCaffeine, added_sugar_g: editingSugar,
+                                         serving_amount: servingAmount, serving_unit: servingUnit,
+                                         source: recognitionSource, time_zone: TimeZone.current.identifier)
                 )
-                mealRecords.insert(record, at: 0)
-                // 【拆分四餐独立数据｜改动：叠加当前餐次的钠、咖啡因至全天总摄入】【录入面板新增钠(mg)调节控件】录入的钠、咖啡因同步叠加至全天总摄入
-                sodiumTotalMg += editingSodium
-                caffeineTotalMg += editingCaffeine
-                // 【拆分四餐独立数据｜改动：叠加当前餐次的饮水量、糖至全天总摄入】【录入面板新增饮水量/添加糖调节控件】叠加至全天总摄入
-                waterTotalL += editingWater
-                addedSugarTotalG += editingSugar
-                // 【本次修复｜饮水联动】单餐录入后，同步全天饮水量到共享 key（补剂页读取）
-                persistDailyWaterIntake()
-                // 【本次修复｜热量缺口健康语义】同步当日摄入热量到共享 key（补剂页计算实际净缺口）
-                persistTodayKcalIntake()
-                // 【网络层对接】持久化到本地
-                if let data = try? JSONEncoder().encode(mealRecords) {
-                    UserDefaults.standard.set(data, forKey: mealRecordsStorageKey)
-                }
-                // 【网络层对接】云端同步（静默）
-                // 【删除同步修复】统一走 syncToBackend()：全量上传（携带本地 id，后端按 id upsert）+ 墓碑删除传播
-                Task {
-                    await syncToBackend()
-                }
+                guard persistMeals([record] + mealRecords) else { return }
+                enqueueSync()
                 resetFoodFields()
                 entryFeedback += 1
                 selectedMealType = nil
@@ -430,9 +438,11 @@ struct DietView: View {
                 Label("添加到\(entryMealType.displayName)", systemImage: "checkmark")
             }
             .buttonStyle(FitPrimaryButtonStyle())
-            .disabled(foodName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(cannotDecode || foodName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                      foodName.count > 100 || !draft.isValid)
 
             Button("汇总四餐草稿并记录") { confirmDailyEntry = true }
+                .disabled(cannotDecode || !canCombineDrafts)
                 .frame(minHeight: 44)
         }
     }
@@ -458,118 +468,6 @@ struct DietView: View {
                 }
             }
         }
-    }
-
-    // MARK: - Camera Placeholder（预留后端食物热量识别算法对接接口）
-    private var cameraPlaceholderView: some View {
-        VStack(spacing: AppleGlassStyle.spacingMD) {
-            Spacer()
-            Image(systemName: "camera.viewfinder")
-                .font(.system(size: 60))
-                .foregroundColor(AppleGlassStyle.textTertiary)
-            Text("拍照识别食物（演示）")
-                .font(.headline).foregroundColor(AppleGlassStyle.textPrimary)
-            Text("演示使用食物名称估算营养信息，不会打开相机。请在保存前核对数值。")
-                .font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
-                .multilineTextAlignment(.center).padding(.horizontal, AppleGlassStyle.spacingLG)
-            // 模拟识别按钮
-            Button {
-                performRecognition()
-            } label: {
-                Label("模拟拍照识别", systemImage: "camera.shutter.button.fill")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(AppleGlassStyle.onAction)
-                    .padding(.horizontal, AppleGlassStyle.spacingLG)
-                    .padding(.vertical, AppleGlassStyle.spacingSM)
-                    .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-            }
-            Spacer()
-            Button("关闭") { showCameraSheet = false }
-                .font(.subheadline).foregroundColor(AppleGlassStyle.textTertiary)
-        }
-        .padding()
-        .background(AppleGlassStyle.groupedBackground)
-    }
-
-    // 【解耦改动】内联食物映射逻辑迁移至 FoodRecognitionService
-    // 后端识别接口适配层：拍照后图像通过接口传输至后端食物热量识别算法
-    // 当前前端演示阶段使用 FoodRecognitionService 模拟识别数据
-    private let foodRecognitionService = FoodRecognitionService()
-
-    private func performRecognition() {
-        Task {
-            let result = await self.foodRecognitionService.recognizeFromAPI(foodName: self.foodName)
-            await MainActor.run {
-                guard self.showCameraSheet else { return }
-                self.editingProtein = result.proteinGrams
-                self.editingFat = result.fatGrams
-                self.editingCarbs = result.carbsGrams
-                self.editingFiber = result.fiberGrams
-                self.editingSodium = result.sodiumMg
-                self.editingSugar = result.sugarG
-                self.kcal = result.kcal
-                self.closeCameraAndShowCompliance()
-            }
-        }
-    }
-
-    private func closeCameraAndShowCompliance() {
-        recognitionFoodName = foodName
-        pendingRecognitionNotice = true
-        showCameraSheet = false
-    }
-
-    // 新增食物识别合规声明弹窗：AI模型估算结果无法保证100%精准，仅作饮食参考
-    private var recognitionCompliancePopover: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: AppleGlassStyle.spacingXS) {
-                Image(systemName: "info.circle").font(.caption2)
-                Text(ComplianceText.alertDisclaimerPrefix).font(.caption2)
-                Spacer()
-            }
-            .foregroundColor(AppleGlassStyle.textTertiary)
-            .padding(.horizontal, AppleGlassStyle.spacingSM)
-            .padding(.vertical, AppleGlassStyle.spacingXS)
-            .background(AppleGlassStyle.ultraThin)
-
-            VStack(spacing: AppleGlassStyle.spacingSM) {
-                ZStack {
-                    Circle().fill(Color.blue.opacity(0.1)).frame(width: 56, height: 56)
-                    Image(systemName: "camera.metering.matrix").font(.title2).foregroundStyle(.blue)
-                }
-                Text("食物识别完成").font(.headline).foregroundColor(AppleGlassStyle.textPrimary)
-                VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                    Text("\"\(recognitionFoodName)\"的营养估算值已填入表单。")
-                        .font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
-                    Text("该结果为模型估算值，无法保证100%精准。蛋白质/脂肪/碳水/膳食纤维四项数值均可手动微调，热量将根据调整后的数值自动重算。")
-                        .font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
-                    Text("AI识别数值仅供日常饮食记录参考，不可作为专业医疗、减脂诊疗依据。")
-                        .font(.subheadline.weight(.medium)).foregroundColor(AppleGlassStyle.textTertiary)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(AppleGlassStyle.spacingSM)
-                .background(Color.blue.opacity(0.04), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-
-                Divider().padding(.horizontal, -AppleGlassStyle.spacingSM)
-
-                Button {
-                    showRecognitionComplianceAlert = false
-                } label: {
-                    Text("我已知晓，开始微调")
-                        .font(.headline.weight(.semibold)).foregroundColor(AppleGlassStyle.onAction)
-                        .frame(maxWidth: .infinity).padding(.vertical, AppleGlassStyle.spacingSM)
-                        .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-                }
-            }
-            .padding(AppleGlassStyle.spacingSM)
-            .background(AppleGlassStyle.standard)
-            .clipShape(RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-        }
-        .padding(.horizontal, AppleGlassStyle.spacingMD)
-        .padding(.vertical, AppleGlassStyle.spacingMD)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppleGlassStyle.groupedBackground)
-        .presentationDetents([.large])
     }
 
     // 【UI 01｜修正】筛选无结果时显示对应餐次，不再留下空白。保留筛选合计和删除确认。
@@ -609,10 +507,12 @@ struct DietView: View {
     private func resetFoodFields() {
         foodName = ""
         editingProtein = 0; editingFat = 0; editingCarbs = 0
-        editingFiber = 0; kcal = 0
+        editingFiber = 0
         editingSodium = 0; editingCaffeine = 0   // 【录入面板新增钠/咖啡因调节控件】重置录入变量
         editingWater = 0; editingSugar = 0  // 【录入面板新增饮水量/添加糖调节控件】重置录入变量
         servingAmount = 1
+        servingUnit = "份"
+        recognitionSource = nil
         // 【修复四餐存储BUG｜改动：重置后自动回写当前餐次的allMealsData，防止切换餐次时旧数据回弹】
         saveEditingNutrients(to: entryMealType)
     }
@@ -628,6 +528,14 @@ struct DietView: View {
         var caffeine: Double = 0
         var water: Double = 0
         var sugar: Double = 0
+        var name = ""
+        var source: String?
+        var servingAmount = 1.0
+        var servingUnit = "份"
+        var values: [Double] { [protein, fat, carbs, fiber, sodium, caffeine, water, sugar] }
+        var isValid: Bool {
+            values.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1_000_000 } && sugar <= carbs
+        }
     }
 
     /// 获取指定餐次的已保存营养素数据，不存在时返回全零默认值
@@ -635,17 +543,25 @@ struct DietView: View {
         return allMealsData[mealType] ?? MealNutrients()
     }
 
-    /// 【修复四餐存储BUG｜1.修正save/load存取逻辑 2.录入控件绑定分餐独立数据源 3.调整onChange存加载执行顺序】
-    /// 将当前编辑面板的营养素数值保存至 allMealsData 中指定餐次，杜绝存入错位
-    private func saveEditingNutrients(to targetMealType: MealType) {
-        allMealsData[targetMealType] = MealNutrients(
-            protein: editingProtein, fat: editingFat, carbs: editingCarbs,
-            fiber: editingFiber, sodium: editingSodium, caffeine: editingCaffeine,
-            water: editingWater, sugar: editingSugar
-        )
+    // 【可靠性 03｜修正】分餐保留名称与份量，防止换餐后套用别的草稿来源。
+    private var draft: MealNutrients {
+        MealNutrients(protein: editingProtein, fat: editingFat, carbs: editingCarbs,
+                      fiber: editingFiber, sodium: editingSodium, caffeine: editingCaffeine,
+                      water: editingWater, sugar: editingSugar, name: foodName, source: recognitionSource,
+                      servingAmount: servingAmount, servingUnit: servingUnit)
     }
 
-    /// 【修复四餐存储BUG｜1.修正save/load存取逻辑 2.录入控件绑定分餐独立数据源 3.调整onChange存加载执行顺序】
+    private var canCombineDrafts: Bool {
+        var drafts = allMealsData
+        drafts[entryMealType] = draft
+        return drafts.values.allSatisfy { $0.isValid } &&
+            drafts.values.contains { $0.values.contains { $0 > 0 } }
+    }
+
+    private func saveEditingNutrients(to targetMealType: MealType) {
+        allMealsData[targetMealType] = draft
+    }
+
     /// 从 allMealsData 加载指定餐次的营养素数据至编辑面板变量，无历史数据时自动归零
     private func loadEditingNutrients() {
         let data = getMealNutrients(entryMealType)
@@ -657,10 +573,14 @@ struct DietView: View {
         editingCaffeine = data.caffeine
         editingWater = data.water
         editingSugar = data.sugar
+        foodName = data.name
+        recognitionSource = data.source
+        servingAmount = data.servingAmount
+        servingUnit = data.servingUnit
     }
 
     // 【拆分四餐独立数据｜修复多餐共用同一录入变量BUG｜改动：一键录入汇总四餐全部营养素总和】【新增一键录入全天总摄入按钮与逻辑】无需选择餐次，直接叠加当前录入的全部营养素至全天总摄入
-    private func quickAddToDailyTotal() {
+    private func quickAddToDailyTotal() -> Bool {
         // 【修复四餐存储BUG｜改动：一键录入前先将当前餐次编辑数据存入对应存储区，确保四餐数据完整】
         saveEditingNutrients(to: entryMealType)
         // 汇总早+午+晚+加餐四餐全部营养素总和
@@ -677,116 +597,102 @@ struct DietView: View {
         let totalCaffeine = breakfastData.caffeine + lunchData.caffeine + dinnerData.caffeine + snackData.caffeine
         let totalWater = breakfastData.water + lunchData.water + dinnerData.water + snackData.water
         // 四餐总热量汇总
-        let totalKcal = totalProtein * 4 + totalFat * 9 + totalCarbs * 4 + totalFiber * 2 + totalSugar * 4
-        // 构建汇总记录（标记为加餐类型兜底）
-        let record = MealRecordModel(
-            foodName: "四餐汇总录入",
-            mealType: .snack,
-            proteinGrams: totalProtein, fatGrams: totalFat, carbsGrams: totalCarbs,
-            dietaryFiber: totalFiber > 0 ? totalFiber : nil,
-            kcal: totalKcal, servingAmount: servingAmount, servingUnit: servingUnit,
-            recognitionSource: nil, createdAt: Date()
-        )
-        mealRecords.insert(record, at: 0)
-        // 叠加四餐汇总的钠、咖啡因、饮水量、糖至全天总摄入【录入面板新增钠(mg)调节控件】叠加钠、咖啡因至全天总摄入
-        sodiumTotalMg += totalSodium
-        caffeineTotalMg += totalCaffeine
-        // 【录入面板新增饮水量/添加糖调节控件】叠加至全天总摄入
-        waterTotalL += totalWater
-        addedSugarTotalG += totalSugar
-        // 【本次修复｜饮水联动】四餐汇总录入后，同步全天饮水量到共享 key（补剂页读取）
-        persistDailyWaterIntake()
-        // 【本次修复｜热量缺口健康语义】同步当日摄入热量到共享 key（补剂页计算实际净缺口）
-        persistTodayKcalIntake()
-        // 【网络层对接】持久化到本地
-        if let data = try? JSONEncoder().encode(mealRecords) {
-            UserDefaults.standard.set(data, forKey: mealRecordsStorageKey)
-        }
-        // 【网络层对接】云端同步（静默）
-        // 【删除同步修复】统一走 syncToBackend()：全量上传（携带本地 id，后端按 id upsert）+ 墓碑删除传播
-        Task {
-            await syncToBackend()
-        }
-        // 一键录入完成后保留四餐已录入数据，不清空各餐
+        let totalKcal = PhysiologyCalcTool.foodEnergy(protein: totalProtein, fat: totalFat,
+                                                      carbs: totalCarbs, fiber: totalFiber)
+        let details = MealDetails(water_l: totalWater, sodium_mg: totalSodium, caffeine_mg: totalCaffeine,
+                                  added_sugar_g: totalSugar, serving_amount: 1, serving_unit: "份",
+                                  source: "combined", time_zone: TimeZone.current.identifier)
+        let record = MealRecordModel(foodName: "四餐汇总录入", mealType: .snack,
+                                     proteinGrams: totalProtein, fatGrams: totalFat, carbsGrams: totalCarbs,
+                                     dietaryFiber: totalFiber > 0 ? totalFiber : nil, kcal: totalKcal,
+                                     recognitionSource: details.source, details: details)
+        guard persistMeals([record] + mealRecords) else { return false }
+        enqueueSync()
+        allMealsData = [:]
+        resetFoodFields()
+        return true
     }
 
     // MARK: - 【删除同步修复｜饮食记录删除】确认删除：墓碑式删除
     // 本地移除 + 移入墓碑落盘，删除后立即同步：墓碑随 deleted_meal_records 上传，
     // 后端按 record_id / 幂等键删除对应行，同步成功后清空墓碑；失败保留待下次重试。
     private func confirmDeleteMeal() {
-        guard let record = pendingDeleteMeal else { return }
-        mealRecords.removeAll { $0.id == record.id }
-        // 持久化到本地
-        if let data = try? JSONEncoder().encode(mealRecords) {
-            UserDefaults.standard.set(data, forKey: mealRecordsStorageKey)
+        guard let session = loadedSession, session == APIClient.shared.sessionID,
+              let record = pendingDeleteMeal else { return }
+        let pending = loadMealPendingDeletes()
+        guard saveMealPendingDeletes(pending + [record]) else { return }
+        // 【可靠性 03｜修正】随餐水分随记录一起撤销，单独记录的饮水不受影响。
+        guard persistMeals(mealRecords.filter { $0.id != record.id }) else {
+            saveMealPendingDeletes(pending)
+            return
         }
-        var pending = loadMealPendingDeletes()
-        pending.append(record)
-        saveMealPendingDeletes(pending)
-        // 【热量缺口健康语义】删除后刷新当日摄入共享 key（补剂页净缺口同步更新）
-        persistDailyWaterIntake()
-        persistTodayKcalIntake()
         pendingDeleteMeal = nil
+        enqueueSync()
+    }
+
+    // 【可靠性 03｜修正】按设备本地日期与 IANA 时区查餐，拒绝跨账号、过日或落后于本地编辑的回包。
+    @MainActor
+    private func loadMealsFromAPI() async {
+        guard let uid = LoginUserStorage.userId, !uid.isEmpty, let session = loadedSession,
+              session == APIClient.shared.sessionID else { return }
+        let revision = mealRevision
+        let date = DailyIntake.dateKey(Date())
+        let zone = TimeZone.current.identifier
+        var query = URLComponents()
+        query.path = "/api/meal/today"
+        query.queryItems = [URLQueryItem(name: "user_id", value: uid),
+                            URLQueryItem(name: "meal_date", value: date),
+                            URLQueryItem(name: "tz", value: zone)]
+        guard let path = query.string?.replacingOccurrences(of: "+", with: "%2B") else { return }
+        do {
+            let resp: MealTodayResponse = try await APIClient.shared.get(path)
+            guard session == APIClient.shared.sessionID, uid == LoginUserStorage.userId,
+                  !Task.isCancelled, date == DailyIntake.dateKey(Date()), date == resp.date,
+                  zone == TimeZone.current.identifier, revision == mealRevision else { return }
+            let pending = Set(loadMealPendingDeletes().map(\.id))
+            // 【可靠性 03｜修正】服务端仅返回该日记录和全部明确删除的 ID。保留其他日期及未同步的记录。
+            let excluded = pending.union(resp.deleted_ids ?? [])
+            var merged = mealRecords.filter { !excluded.contains($0.id) }
+            for item in resp.meals {
+                guard let id = UUID(uuidString: item.record_id), !excluded.contains(id),
+                      let meal = Self.mealType(item.meal_type),
+                      let created = Self.parseBackendDate(item.recorded_at) else { continue }
+                let index = merged.firstIndex { $0.id == id }
+                let details = item.details ?? index.flatMap { merged[$0].details }
+                let record = MealRecordModel(
+                    id: id, foodName: item.food_name, mealType: meal,
+                    proteinGrams: item.protein_g, fatGrams: item.fat_g, carbsGrams: item.carbs_g,
+                    dietaryFiber: item.fiber_g, kcal: item.kcal,
+                    servingAmount: details?.serving_amount ?? 1, servingUnit: details?.serving_unit ?? "份",
+                    recognitionSource: details?.source, createdAt: created, details: details
+                )
+                if let index { merged[index] = record } else { merged.append(record) }
+            }
+            guard persistMeals(merged.sorted { $0.createdAt > $1.createdAt }) else { return }
+            if UserDefaults.standard.string(forKey: pendingVersionKey) == nil && pending.isEmpty {
+                syncMessage = nil
+            }
+        } catch {
+            guard session == APIClient.shared.sessionID, !Task.isCancelled else { return }
+            if syncMessage == nil { syncMessage = "暂时无法读取云端记录，当前显示本机数据。" }
+        }
+    }
+
+    private func enqueueSync() {
+        guard loadedSession == APIClient.shared.sessionID else { return }
+        UserDefaults.standard.set(UUID().uuidString, forKey: pendingVersionKey)
+        syncMessage = "已保存到本机，等待同步。"
         Task { await syncToBackend() }
     }
 
-    // 【网络层对接】从后端 API 加载今日饮食记录
-    // 【删除同步修复】映射时保留后端 record_id（打通删除/更新闭环）；recorded_at 统一按 UTC 解析
-    //（后端 naive 字符串无时区，按设备本地时区解析会造成 8 小时错位，破坏幂等键与当日过滤）；
-    // 拉取改为按 id 合并（后端记录 upsert 到本地、未同步记录保留），并跳过墓碑防止「复活」。
-    private func loadMealsFromAPI() async {
-        guard let uid = LoginUserStorage.userId, !uid.isEmpty else { return }
-        do {
-            let resp: MealTodayResponse = try await APIClient.shared.get("/api/meal/today?user_id=\(uid)")
-            if !resp.meals.isEmpty {
-                let backendRecords = resp.meals.map { item -> MealRecordModel in
-                    MealRecordModel(
-                        id: UUID(uuidString: item.record_id) ?? UUID(),
-                        foodName: item.food_name,
-                        mealType: MealType(rawValue: item.meal_type) ?? .breakfast,
-                        proteinGrams: item.protein_g,
-                        fatGrams: item.fat_g,
-                        carbsGrams: item.carbs_g,
-                        dietaryFiber: item.fiber_g,
-                        kcal: item.kcal,
-                        createdAt: Self.parseBackendDate(item.recorded_at)
-                    )
-                }
-                await MainActor.run {
-                    let pending = loadMealPendingDeletes()
-                    var merged = mealRecords
-                    for backendRecord in backendRecords {
-                        if pending.contains(where: { Self.isSameRecord($0, backendRecord) }) {
-                            continue
-                        }
-                        if let idx = merged.firstIndex(where: { Self.isSameRecord($0, backendRecord) }) {
-                            merged[idx] = backendRecord
-                        } else {
-                            merged.append(backendRecord)
-                        }
-                    }
-                    mealRecords = merged
-                    // 缓存到本地
-                    if let data = try? JSONEncoder().encode(merged) {
-                        UserDefaults.standard.set(data, forKey: mealRecordsStorageKey)
-                    }
-                    // 【本次修复｜热量缺口健康语义】后端同步覆盖后刷新当日摄入共享 key，
-                    // 避免多设备场景下补剂页净缺口计算滞后
-                    persistTodayKcalIntake()
-                    print("[DietView] 从后端合并 \(backendRecords.count) 条饮食记录（合并后 \(merged.count) 条）")
-                }
-            }
-        } catch {
-            print("[DietView] 后端加载饮食记录失败: \(error.localizedDescription)")
-        }
-    }
-
-    // MARK: - 【删除同步修复】批量同步到后端
-    /// 将全部饮食记录 + 待删除墓碑异步同步到后端 sync/batch。
-    /// 上传携带本地 id（record_id），后端按 (user_id, id) upsert，前后端 id 保持一致；
-    /// 墓碑随 deleted_meal_records 上传，后端按 id / 幂等键删除，同步成功后清空墓碑。
+    // 【可靠性 03｜修正】串行发送，成功只移除本次明确确认的项；网络失败保留持久化队列。
+    @MainActor
     private func syncToBackend() async {
-        guard let uid = LoginUserStorage.userId, !uid.isEmpty else { return }
+        guard !isSyncing, !cannotDecode, let uid = LoginUserStorage.userId, !uid.isEmpty,
+              let session = loadedSession, session == APIClient.shared.sessionID else { return }
+        let sentVersion = UserDefaults.standard.string(forKey: pendingVersionKey)
+        isSyncing = true
+        defer { isSyncing = false }
         let records = mealRecords
         let pending = loadMealPendingDeletes()
         let syncRecords = records.map { r -> MealSyncRecord in
@@ -799,7 +705,8 @@ struct DietView: View {
                 fat_g: r.fatGrams,
                 carbs_g: r.carbsGrams,
                 fiber_g: r.dietaryFiber ?? 0,
-                kcal: r.kcal
+                kcal: r.kcal,
+                details: r.details
             )
         }
         let deletedRecords = pending.map { r -> DeletedMealSyncRecord in
@@ -825,53 +732,65 @@ struct DietView: View {
             sleep_records: []
         )
         do {
-            let _: SyncBatchResponse = try await APIClient.shared.post("/api/sync/batch", body: body)
-            // 同步成功：清空墓碑（后端已执行删除），失败保留待下次重试
-            await MainActor.run {
-                if !loadMealPendingDeletes().isEmpty {
-                    saveMealPendingDeletes([])
-                }
+            let response: SyncBatchResponse = try await APIClient.shared.post("/api/sync/batch", body: body)
+            guard session == APIClient.shared.sessionID, uid == LoginUserStorage.userId else { return }
+            let confirmed = response.deletedIDs("meal").intersection(Set(pending.map(\.id)))
+            let remaining = loadMealPendingDeletes().filter { !confirmed.contains($0.id) }
+            guard saveMealPendingDeletes(remaining) else { return }
+            let obsolete = response.obsoleteIDs("meal")
+            if !obsolete.isEmpty {
+                guard persistMeals(mealRecords.filter { !obsolete.contains($0.id) }) else { return }
             }
-            print("[DietView] 云端同步成功: 上传 \(records.count) 条, 删除 \(deletedRecords.count) 条")
+            if sentVersion != UserDefaults.standard.string(forKey: pendingVersionKey) {
+                Task { await syncToBackend() }
+            } else if remaining.isEmpty {
+                UserDefaults.standard.removeObject(forKey: pendingVersionKey)
+                syncMessage = nil
+            } else {
+                syncMessage = "部分删除仍待服务器确认。"
+            }
         } catch {
-            print("[DietView] 云端同步失败: \(error.localizedDescription)")
+            guard session == APIClient.shared.sessionID else { return }
+            syncMessage = "已保存到本机，云端同步未完成。"
         }
     }
 
-    // MARK: - 墓碑持久化（UserDefaults，账号作用域）
+    // MARK: - 墓碑持久化（按账号保护）
     private func loadMealPendingDeletes() -> [MealRecordModel] {
-        guard let data = UserDefaults.standard.data(forKey: mealPendingDeletesKey),
+        guard let data = AccountScopedStore.data(forKey: mealPendingDeletesKey),
               let saved = try? JSONDecoder().decode([MealRecordModel].self, from: data) else {
             return []
         }
         return saved
     }
 
-    private func saveMealPendingDeletes(_ records: [MealRecordModel]) {
-        if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: mealPendingDeletesKey)
+    @discardableResult
+    private func saveMealPendingDeletes(_ records: [MealRecordModel]) -> Bool {
+        guard let data = try? JSONEncoder().encode(records) else { return false }
+        return AccountScopedStore.set(data, forKey: mealPendingDeletesKey)
+    }
+
+    private static func mealType(_ raw: String) -> MealType? {
+        switch raw {
+        case "breakfast": return .breakfast
+        case "lunch": return .lunch
+        case "dinner": return .dinner
+        case "snack": return .snack
+        case "supplement": return .supplement
+        default: return MealType(rawValue: raw)
         }
     }
 
-    /// 判断两条记录是否为同一条：id 相同，或幂等键 (foodName, mealType, createdAt) 匹配（秒级容差，兼容本地纳秒精度 vs 后端秒精度）
-    private static func isSameRecord(_ a: MealRecordModel, _ b: MealRecordModel) -> Bool {
-        if a.id == b.id { return true }
-        guard a.foodName == b.foodName, a.mealType == b.mealType else { return false }
-        return abs(a.createdAt.timeIntervalSince(b.createdAt)) < 1.0
-    }
-
-    /// 解析后端 recorded_at（兼容 ISO8601 带时区 / 无时区两种格式），失败回退当前时间
-    /// 【删除同步修复】无时区字符串（如 "2026-08-03T05:30:12"）统一按 UTC 解释，
-    /// 与后端存储/同步的 recorded_at 语义一致，避免按设备本地时区解析导致时间错位。
-    private static func parseBackendDate(_ raw: String) -> Date {
+    // 【可靠性 03｜修正】无时区的旧值按 UTC 解释，非法时间不能算作今天。
+    private static func parseBackendDate(_ raw: String) -> Date? {
         let iso = ISO8601DateFormatter()
-        if let d = iso.date(from: raw) { return d }
-        let fallback = DateFormatter()
-        fallback.locale = Locale(identifier: "en_US_POSIX")
-        fallback.timeZone = TimeZone(identifier: "UTC")
-        fallback.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        if let d = fallback.date(from: raw) { return d }
-        return Date()
+        for candidate in [raw, raw + "Z"] {
+            iso.formatOptions = [.withInternetDateTime]
+            if let date = iso.date(from: candidate) { return date }
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = iso.date(from: candidate) { return date }
+        }
+        return nil
     }
 
     /// 序列化同步时间戳：ISO8601 秒精度（与后端解析保持一致，保证幂等键秒级可比）
@@ -889,8 +808,11 @@ struct MealLogRow: View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 6) {
                 Text("蛋白质 \(record.proteinGrams, specifier: "%.0f") g · 脂肪 \(record.fatGrams, specifier: "%.0f") g · 碳水 \(record.carbsGrams, specifier: "%.0f") g · 纤维 \(record.dietaryFiber ?? 0, specifier: "%.0f") g")
-                if record.recognitionSource == "camera" {
-                    Label("相机识别", systemImage: "camera")
+                if let info = record.details {
+                    Text("钠 \(info.sodium_mg.formatted()) mg · 添加糖 \(info.added_sugar_g.formatted()) g · 咖啡因 \(info.caffeine_mg.formatted()) mg · 饮水 \(info.water_l.formatted()) L")
+                    if info.source == "name_example" {
+                        Text("按名称参考 · \(info.serving_amount.formatted()) 克，可能含手动调整")
+                    }
                 }
             }
             .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
@@ -920,6 +842,83 @@ struct MealLogRow: View {
         case .dinner: return AppleGlassStyle.iris
         case .snack: return AppleGlassStyle.move
         case .supplement: return AppleGlassStyle.water
+        }
+    }
+}
+
+// 【可靠性 03｜修正】按份量预览和逐项确认。样例中的总糖不能当成添加糖自动写入。
+private enum FoodField: String, CaseIterable {
+    case protein = "蛋白质"
+    case fat = "脂肪"
+    case carbs = "碳水"
+    case fiber = "膳食纤维"
+    case sodium = "钠"
+
+    func amount(_ values: NutritionPer100g) -> Double {
+        switch self {
+        case .protein: return values.protein_g
+        case .fat: return values.fat_g
+        case .carbs: return values.carbs_g
+        case .fiber: return values.fiber_g
+        case .sodium: return values.sodium_mg
+        }
+    }
+}
+
+private struct FoodLookupSheet: View {
+    let name: String
+    let apply: (Double, NutritionPer100g, Set<FoodField>) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var grams = 100.0
+    @State private var result: FoodRecognitionResponse?
+    @State private var failed = false
+    @State private var selected = Set(FoodField.allCases)
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let result {
+                    Section(result.food_name) {
+                        Text("参考值按每 100 克给出。修改实际份量后，只替换已勾选的项目。")
+                        TextField("实际份量（克）", value: $grams, format: .number)
+                            .keyboardType(.decimalPad)
+                        ForEach(FoodField.allCases, id: \.self) { field in
+                            let value = field.amount(result.nutrition_per_100g) * grams / 100
+                            Toggle(isOn: Binding(get: { selected.contains(field) }, set: { enabled in
+                                if enabled { selected.insert(field) } else { selected.remove(field) }
+                            })) {
+                                Text("\(field.rawValue) \(value, specifier: "%.2f") \(field == .sodium ? "mg" : "g")")
+                            }
+                        }
+                        Text("示例库仅供参考。添加糖、饮水和咖啡因请按实际记录。")
+                    }
+                } else if failed {
+                    Text("查询未成功或示例库未收录该食物，已保留全部草稿。")
+                } else {
+                    ProgressView("正在查询营养示例")
+                }
+            }
+            .navigationTitle("按名称查营养示例")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if let result {
+                        Button("填入") {
+                            apply(grams, result.nutrition_per_100g, selected)
+                            dismiss()
+                        }
+                        .disabled(grams <= 0 || !grams.isFinite || grams > 100_000 || selected.isEmpty)
+                    }
+                }
+            }
+            .task {
+                do {
+                    result = try await FoodRecognitionService().recognizeFromAPI(foodName: name)
+                } catch {
+                    failed = true
+                }
+            }
         }
     }
 }

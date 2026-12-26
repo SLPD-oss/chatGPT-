@@ -19,3 +19,12 @@ class User(Base):
     device_id = Column(String(64), default="")
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class UserSession(Base):
+    """【可靠性 03｜修正】只保存随机会话凭据的摘要，过期时间使用 UTC。"""
+    __tablename__ = "user_sessions"
+
+    token_hash = Column(CHAR(64), primary_key=True)
+    user_id = Column(CHAR(36), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)

@@ -9,10 +9,11 @@ final class SupplementPlanService {
     static let shared = SupplementPlanService()
     private init() {}
 
-    /// 从后端获取补剂方案，后端不可用时返回默认空方案
+    /// 【可靠性 03｜修正】个人方案不可用时不向 UI 回传带默认数字的示例。
     /// - Parameter body: 用户身体数据
     /// - Returns: SupplementPlanMock
-    func fetchPlan(for body: BodyDataModel) async -> SupplementPlanMock {
+    func fetchPlan(for body: BodyDataModel) async -> SupplementPlanMock? {
+        guard let local = PhysiologyCalcTool.targets(for: body) else { return nil }
         do {
             let req = SupplementPlanRequest(
                 weight_kg: body.weightKg,
@@ -27,6 +28,14 @@ final class SupplementPlanService {
             let resp: SupplementPlanResponse = try await APIClient.shared.post(
                 "/api/supplement-plan", body: req
             )
+            let values = resp.nutrition_targets
+            guard abs(resp.protein_target_g - local.proteinG) < 0.01,
+                  abs(resp.tdee_kcal - local.dailyKcal - local.baseDeficit) < 0.01,
+                  abs(values.daily_kcal - local.dailyKcal) < 0.01,
+                  abs(values.protein_g - local.proteinG) < 0.01,
+                  abs(values.carbs_g - local.carbsG) < 0.01,
+                  abs(values.fat_g - local.fatG) < 0.01,
+                  abs(values.fiber_g - local.fiberG) < 0.01 else { return nil }
             return SupplementPlanMock(
                 bmi: resp.bmi,
                 bmiNote: "BMI \(String(format: "%.1f", resp.bmi)) — 筛查区间：\(resp.bmi_screening_zone)",
@@ -47,8 +56,7 @@ final class SupplementPlanService {
                 )
             )
         } catch {
-            print("[SupplementPlanService] 后端不可用: \(error.localizedDescription)")
-            return SupplementPlanMock() // 返回默认空方案
+            return nil
         }
     }
 }

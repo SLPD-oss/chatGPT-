@@ -20,39 +20,22 @@ struct SupplementView: View {
     // 【修复肌酸饮水单次同步BUG｜改动业务：注入全局响应式肌酸单例，替代页面本地肌酸变量】
     @EnvironmentObject var creatineManager: GlobalCreatineManager
 
-    // 当日补剂摄入量（蛋白粉/VD3/鱼油仍为本地记录，肌酸已迁移至全局单例）
-    @State private var proteinPowderG: Double = 0
-    @State private var vitaminD3Mcg: Double = 0
-    @State private var fishOilMg: Double = 0
+    // 【可靠性 03｜修正】当日分项由全局记录器统一发布，避免切页后各自保存旧副本。
+    private var waterIntakeTodayL: Double { creatineManager.waterTotalLiters }
+    @State private var writeFailed = false
 
     // 【UI 01｜更新】修改饮水总量时先编辑草稿，取消不会覆盖已记录值。
     @State private var editingWater = false
     @State private var waterDraft = ""
     @State private var showNotes = false
 
-    // 【保守减脂热量计算逻辑】总热量缺口状态
-    @State private var totalDeficitToday: Double = 0
-    // 【本次修复｜热量缺口健康语义】实际净缺口状态（建议总缺口 − 当日饮食摄入，扣摄入）
-    @State private var actualNetDeficitToday: Double = 0
-    // 【本次修复｜热量缺口健康语义】当日饮食摄入热量（来自饮食页共享 key）
-    @State private var todayKcalIntake: Double = 0
-    @State private var showDeficitWarning: Bool = false
+    @State private var plan: SupplementPlanMock?
+    private var targets: NutritionTargets? { PhysiologyCalcTool.targets(for: bodyData) }
 
-    // 【补剂页新增肌酸饮水量进度条】饮水追踪状态（肌酸数据已迁移至全局单例）
-    @State private var waterIntakeTodayL: Double = 0
-
-    // 【网络层对接】plan 从本地 MockDataSource 改为异步 SupplementPlanService
-    // 【UI 01｜修正】接口不可用时服务会返回示例方案，在参考区明确区分。
-    @State private var plan: SupplementPlanMock = SupplementPlanMock()
-
-    // 【网络层对接】补剂摄入持久化 Key
-    // 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录回退原始 key
-    private var supplementIntakeStorageKey: String {
-        AccountScopedStore.scopedKey("saved_supplementIntake_v1")
-    }
-    // 【本次修复｜热量缺口健康语义】当日摄入热量共享 Key（账号作用域，与饮食页共用）
-    private var dailyKcalIntakeKey: String {
-        AccountScopedStore.scopedKey("dailyKcalIntake_v1")
+    private var planKey: [String] {
+        [LoginUserStorage.userId ?? "", bodyData.sex.rawValue, bodyData.activityLevel.rawValue,
+         String(bodyData.age), String(bodyData.weightKg), String(bodyData.heightCm),
+         String(bodyData.bodyFatPercent), String(bodyData.waistCm), String(bodyData.neckCm)]
     }
 
     private var moduleCount: Int {
@@ -61,13 +44,7 @@ struct SupplementView: View {
 
     // MARK: - 补剂目标值（按原有规则计算）
 
-    /// 蛋白粉每日目标 (g) — 按体重 1.6g/kg 扣除预估天然食物蛋白后缺口
-    private var proteinPowderTarget: Double {
-        let total = bodyData.weightKg * 1.6
-        let natural = bodyData.weightKg * 0.8  // 预估天然食物提供 0.8g/kg
-        return max(total - natural, 20)
-    }
-
+    // 【可靠性 03｜修正】蛋白粉克数不等于蛋白克数，缺少产品标签时只累计用量。
     /// 肌酸每日推荐 (g) — 维持期 5g
     private var creatineTarget: Double { 5.0 }
 
@@ -77,12 +54,6 @@ struct SupplementView: View {
     /// 鱼油EPA+DHA每日目标 (mg) — min(体重*30, 2000)
     private var fishOilTarget: Double {
         min(bodyData.weightKg * 30, 2000)
-    }
-
-    // 【本次修复｜饮水联动】全天饮水量共享 Key（账号作用域）：
-    // 与饮食页共用，补剂页录入/读取与饮食页保持一致
-    private var dailyWaterIntakeKey: String {
-        AccountScopedStore.scopedKey("dailyWaterIntake_v1")
     }
 
     var body: some View {
@@ -104,14 +75,15 @@ struct SupplementView: View {
                 }
                 .fitCard()
                 DisclosureGroup {
-                    if plan.nutritionTargets == nil {
-                        ComplianceText(text: "暂未获取个人方案。下方包含示例数值，不能作为你的个人目标。")
+                    if plan != nil {
+                        supplementModules
+                    } else {
+                        ComplianceText(text: "暂无可核对的个人方案。请检查身体档案及网络，仍可手动记录。")
                     }
-                    supplementModules
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Label("量化参考", systemImage: "book.closed").font(.headline)
-                        Text("\(identityVM.currentIdentity.rawValue) · \(moduleCount) 项指标")
+                        Text(plan == nil ? "暂无方案" : "\(identityVM.currentIdentity.rawValue) · \(moduleCount) 项指标")
                             .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
                     }
                 }
@@ -123,8 +95,11 @@ struct SupplementView: View {
         // 【UI 02｜更新】只有确认后才累加，手势关闭、取消和切换杯量都不会触发保存。
         .sheet(isPresented: $addingWater) {
             WaterEntrySheet(current: waterIntakeTodayL, target: creatineManager.waterTargetLiters) { total in
-                waterIntakeTodayL = total
-                saveSupplementIntake()
+                guard creatineManager.update(\.separateWaterL, to: max(0, total - creatineManager.mealWaterLiters)) else {
+                    writeFailed = true
+                    addingWater = false
+                    return
+                }
                 waterFeedback += 1
                 addingWater = false
             }
@@ -132,44 +107,30 @@ struct SupplementView: View {
         .sensoryFeedback(.success, trigger: waterFeedback)
         .sheet(isPresented: $editingWater) { waterEditor }
         .sheet(isPresented: $showNotes) { supplementNotes }
-        //【修复数据读取逻辑】每次进入页面从UserDefaults读取最新身体数据，与BodyDataInputView/MineView联动
-        //【修复肌酸饮水单次同步BUG｜改动业务：肌酸数据已由全局单例自动管理，无需手动加载】
         .onAppear {
             loadBodyDataFromStorage()
-            // 【网络层对接】从本地持久化加载补剂摄入量
-            if let data = UserDefaults.standard.data(forKey: supplementIntakeStorageKey),
-               let saved = try? JSONDecoder().decode(SupplementIntakeData.self, from: data) {
-                proteinPowderG = saved.proteinPowderG
-                vitaminD3Mcg = saved.vitaminD3Mcg
-                fishOilMg = saved.fishOilMg
-                waterIntakeTodayL = saved.waterIntakeTodayL
-            }
-            // 【本次修复｜饮水联动】以共享 key 为准覆盖本地值（饮食页录入的饮水量在此生效）
-            waterIntakeTodayL = UserDefaults.standard.double(forKey: dailyWaterIntakeKey)
-            refreshCalorieDeficit()
-            // 【网络层对接】异步加载补剂方案（后端优先，本地降级）
-            Task {
-                let fetchedPlan = await SupplementPlanService.shared.fetchPlan(for: bodyData)
-                // 保存 nutrition_targets 到 UserDefaults 供 DietView 使用
-                if let nt = fetchedPlan.nutritionTargets {
-                    let targets = NutritionTargets(
-                        dailyKcal: nt.dailyKcal,
-                        proteinG: nt.proteinG,
-                        fatG: nt.fatG,
-                        carbsG: nt.carbsG,
-                        fiberG: nt.fiberG,
-                        bmr: 0,
-                        baseDeficit: nt.baseDeficitKcal
-                    )
-                    targets.saveToStorage()
-                    // 【方案A】saveToStorage 兼容壳写入原始 key，这里统一走 Repository 按当前账号隔离落盘
-                    NutritionTargetsRepository.save(targets)
-                }
-                plan = fetchedPlan
-            }
+            creatineManager.reloadForCurrentAccount()
         }
-        .sheet(isPresented: $showDeficitWarning) {
-            deficitWarningSheet
+        .onChange(of: day) { _, _ in
+            addingWater = false
+            editingWater = false
+            creatineManager.reloadForCurrentAccount()
+        }
+        .alert("未能保存摄入量", isPresented: $writeFailed) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("请确认日期与当前账号，稍后再试。")
+        }
+        // 【可靠性 03｜修正】先用当前档案生成一致目标，服务故障、旧会话或旧资料的回包不写入。
+        .task(id: planKey) {
+            plan = nil
+            guard let current = targets else { return }
+            NutritionTargetsRepository.save(current)
+            let session = APIClient.shared.sessionID
+            let snapshot = planKey
+            let fetched = await SupplementPlanService.shared.fetchPlan(for: bodyData)
+            guard !Task.isCancelled, snapshot == planKey, session == APIClient.shared.sessionID else { return }
+            plan = fetched
         }
     }
 
@@ -264,27 +225,25 @@ struct SupplementView: View {
             }
             VStack(spacing: 0) {
                 supplementRow("蛋白粉", icon: "takeoutbag.and.cup.and.straw.fill", color: AppleGlassStyle.move,
-                              amount: $proteinPowderG, target: proteinPowderTarget, step: 5, unit: "g")
+                              amount: intakeBinding(\.proteinPowderG), target: 0, step: 5, unit: "g")
                 Divider().padding(.leading, 52)
                 supplementRow("肌酸", icon: "bolt.fill", color: AppleGlassStyle.accent,
-                              amount: creatineBinding, target: creatineTarget, step: 1, unit: "g")
+                              amount: intakeBinding(\.creatineG), target: creatineTarget, step: 1, unit: "g")
                 Divider().padding(.leading, 52)
                 supplementRow("维生素 D3", icon: "sun.max.fill", color: AppleGlassStyle.amber,
-                              amount: $vitaminD3Mcg, target: vitaminD3Target, step: 5, unit: "μg")
+                              amount: intakeBinding(\.vitaminD3Mcg), target: vitaminD3Target, step: 5, unit: "μg")
                 Divider().padding(.leading, 52)
                 supplementRow("鱼油", icon: "fish.fill", color: AppleGlassStyle.water,
-                              amount: $fishOilMg, target: fishOilTarget, step: 250, unit: "mg")
+                              amount: intakeBinding(\.fishOilMg), target: fishOilTarget, step: 250, unit: "mg")
             }
             .padding(.horizontal, 14).padding(.vertical, 4)
             .fitCard(padding: 0)
         }
     }
 
-    private var creatineBinding: Binding<Double> {
-        Binding(get: { creatineManager.todayCreatineGrams }, set: { newValue in
-            let delta = newValue - creatineManager.todayCreatineGrams
-            if delta > 0 { creatineManager.incrementCreatine(by: delta) }
-            if delta < 0 { creatineManager.decrementCreatine(by: -delta) }
+    private func intakeBinding(_ path: WritableKeyPath<DailyIntake, Double>) -> Binding<Double> {
+        Binding(get: { creatineManager.today[keyPath: path] }, set: { value in
+            if !creatineManager.update(path, to: value) { writeFailed = true }
         })
     }
 
@@ -292,7 +251,7 @@ struct SupplementView: View {
                                amount: Binding<Double>, target: Double, step: Double, unit: String) -> some View {
         let current = amount.wrappedValue
         let increment = "\(Int(step)) \(unit)"
-        let goal = target > 0 ? target.formatted(.number.precision(.fractionLength(0...1))) : "—"
+        let goal = target > 0 && targets != nil ? target.formatted(.number.precision(.fractionLength(0...1))) : "—"
         return FitRow {
             HStack(spacing: 12) {
                 FitBadge(icon: icon, color: color)
@@ -308,13 +267,11 @@ struct SupplementView: View {
                 if editingSupplements {
                     FitStepButton(label: "\(title) 减少 \(increment)", plus: false) {
                         amount.wrappedValue = max(0, amount.wrappedValue - step)
-                        saveSupplementIntake()
                     }
                     .disabled(current <= 0)
                 }
                 Button {
                     amount.wrappedValue += step
-                    saveSupplementIntake()
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "plus").font(.headline)
@@ -340,14 +297,14 @@ struct SupplementView: View {
                     Text("活动消耗和训练时长只汇总当天已记录的动作。力量训练按每组约 2 分钟估算，有氧训练使用录入时长。")
                     Text("\(FitActivity.energyScale, specifier: "%.0f") 千卡和 \(FitActivity.minutesScale, specifier: "%.0f") 分钟仅作圆环的显示刻度，不代表个人训练建议。")
                     Text(creatineManager.waterDescText)
-                    Text("饮水和补剂保留上次记录。跨日后可用「修改总量」或「编辑」调整。")
+                    Text("饮水和补剂按本地日期分别统计。单独饮水和补剂仅保存在本机，随餐饮水计入餐食。")
                 }
                 Section("补剂记录") {
                     Text("点加号记录一次。点「编辑」可查看每日参考量和单次记录量，或用减号撤回。")
                     Text("记录肌酸后，补剂和饮食页面会同步调整饮水参考量。")
                 }
                 Section("记录说明") {
-                    Text("蛋白粉只统计补剂，天然食物中的蛋白质在饮食页记录。")
+                    Text("这里记录蛋白粉的重量。蛋白质和热量请按产品营养标签在饮食页录入一次。")
                     Text("肌酸按克记录，页面显示维持期参考量。")
                     Text("维生素 D3 的 20 μg 相当于 800 IU。")
                     Text("鱼油按 EPA 与 DHA 的合计含量记录，不按胶囊总重量计算。")
@@ -374,36 +331,36 @@ struct SupplementView: View {
     }
 
     private func buildModules() -> [SupplementModule] {
-        let p = plan
+        guard let p = plan else { return [] }
         let fOil = fishOilTarget
         return [
             SupplementModule(id: "bmi", icon: "flame.fill", title: "BMI 筛查区间",
                 value: String(format: "%.1f", p.bmi), unit: "kg/m²",
-                note: plan.nutritionTargets == nil ? "示例数据" : "区间：\(bodyData.bmiScreeningZone)"),
+                note: "区间 · \(bodyData.bmiScreeningZone)"),
             SupplementModule(id: "tdee", icon: "bolt.fill", title: "TDEE 能量参考",
                 value: String(format: "%.0f", p.tdeeKcal), unit: "kcal/日",
-                note: "活动系数 1.55 × BMR"),
+                note: "按档案活动水平估算，已含日常活动与训练"),
             SupplementModule(id: "protein", icon: "fish.fill", title: "全天总蛋白目标",
                 value: String(format: "%.1f", p.proteinTargetGrams), unit: "g/日",
-                note: "1.8g/kg·含饮食+补剂"),
-            SupplementModule(id: "whey", icon: "cup.and.saucer.fill", title: "乳清蛋白参考",
-                value: String(format: "%.1f", p.wheyScoopsReference), unit: "勺/日",
-                note: "30g/勺折算 · 饮食蛋白不足时补充"),
+                note: "2.0 g/kg · 含饮食和补剂中的蛋白质"),
+            SupplementModule(id: "proteinToday", icon: "cup.and.saucer.fill", title: "饮食已记蛋白",
+                value: String(format: "%.1f", creatineManager.mealProtein), unit: "g",
+                note: "与饮食页相同，蛋白粉请按实际蛋白含量录入"),
             SupplementModule(id: "fishOil", icon: "waveform.path.ecg", title: "鱼油参考",
                 value: String(format: "%.0f", fOil), unit: "mg EPA+DHA/日",
-                note: "循证文献健身安全摄入区间"),
+                note: "仅作记录参考，请核对产品标签"),
             SupplementModule(id: "vd3", icon: "sun.max.fill", title: "维生素D3参考",
-                value: "2000", unit: "IU/日",
-                note: "循证运动生理文献参考摄入量"),
+                value: "800", unit: "IU/日",
+                note: "与记录页 20 μg 等值"),
             SupplementModule(id: "creatine", icon: "bolt.shield.fill", title: "肌酸参考",
                 value: "5", unit: "g/日",
                 note: "单水肌酸维持用量"),
             SupplementModule(id: "water", icon: "drop.fill", title: "水分参考",
-                value: String(format: "%.2f", p.waterLitersReference), unit: "L/日",
-                note: "33 mL/kg·体重"),
+                value: String(format: "%.2f", creatineManager.waterTargetLiters), unit: "L/日",
+                note: creatineManager.waterDescText),
             SupplementModule(id: "bodyFat", icon: "scalemass.fill", title: "体脂率参考",
                 value: String(format: "%.1f", p.bodyFat), unit: "%",
-                note: "U.S. Navy 公式估算"),
+                note: "来自身体档案"),
         ]
     }
 
@@ -435,119 +392,36 @@ struct SupplementView: View {
         bodyData = saved
     }
 
-    // MARK: - 【补剂页总缺口红色进度条】实时计算并刷新总热量缺口
-    // 【解耦改动】NutritionTargets.loadFromStorage() → NutritionTargetsRepository.load()
-    // 【本次修复｜热量缺口健康语义】拆分「建议总缺口（目标）」与「实际净缺口（扣摄入）」：
-    // 警示基于实际净缺口（max(建议总缺口 − 当日摄入, 0)），消除"正常训练+正常饮食被误报"的问题
-    private func refreshCalorieDeficit() {
-        let nutritionTargets = NutritionTargetsRepository.load()
-        let baseDeficit = nutritionTargets?.baseDeficit ?? 0
-        let todayExercise = PhysiologyCalcTool.sumTodayTrainingConsume()
-        totalDeficitToday = PhysiologyCalcTool.calcTotalCalorieDeficit(
-            baseDeficit: baseDeficit, exerciseConsume: todayExercise
-        )
-        // 【本次修复｜热量缺口健康语义】读取当日饮食摄入（饮食页共享 key），计算实际净缺口
-        todayKcalIntake = UserDefaults.standard.double(forKey: dailyKcalIntakeKey)
-        actualNetDeficitToday = max(totalDeficitToday - todayKcalIntake, 0)
-        // 【本次修复｜删除手动录入】警示始终基于公式计算的实际净缺口（扣摄入）
-        if PhysiologyCalcTool.isDeficitOverWarningThreshold(actualNetDeficitToday) {
-            showDeficitWarning = true
-        }
-    }
-
-    // 【UI 01｜修正】警示只在原判断条件成立时标红，说明与计算明细按需展开。
+    // 【可靠性 03｜修正】分开显示目标、已记录摄入和估算消耗，不据未完成的当天记录触发医疗风险警报。
     private var calorieDeficitCard: some View {
-        let warning = PhysiologyCalcTool.isDeficitOverWarningThreshold(actualNetDeficitToday)
+        let logged = creatineManager.mealKcal
         return DisclosureGroup {
             VStack(alignment: .leading, spacing: 8) {
-                Text("建议总缺口 \(totalDeficitToday, specifier: "%.0f") kcal")
-                Text("基础缺口 \(NutritionTargetsRepository.load()?.baseDeficit ?? 0, specifier: "%.0f") kcal · 运动消耗 \(PhysiologyCalcTool.sumTodayTrainingConsume(), specifier: "%.0f") kcal")
-                Text("已摄入 \(todayKcalIntake, specifier: "%.0f") kcal，扣除后为实际净缺口。")
-                if warning {
-                    Button("查看风险提示") { showDeficitWarning = true }.frame(minHeight: 44)
+                Text("已记录摄入 \(logged, specifier: "%.0f") 千卡")
+                if let targets {
+                    let expenditure = targets.dailyKcal + targets.baseDeficit
+                    Text("摄入目标 \(targets.dailyKcal, specifier: "%.0f") 千卡")
+                    Text("预计全天消耗 \(expenditure, specifier: "%.0f") 千卡，计划差值 \(targets.baseDeficit, specifier: "%.0f") 千卡")
+                    Text("消耗估算已含日常活动与训练。未录完全天饮食前，无法据此判断实际能量缺口。")
+                } else {
+                    Text("当前身体档案暂时无法生成一致的成人参考值。")
                 }
             }
             .font(.subheadline).padding(.top, 12)
         } label: {
             FitRow {
-                Label("实际净缺口", systemImage: warning ? "exclamationmark.triangle.fill" : "flame")
-                    .font(.headline)
+                Label("今日摄入进度", systemImage: "flame").font(.headline)
             } trailing: {
-                Text("\(actualNetDeficitToday, specifier: "%.0f") kcal")
-                    .font(.headline.monospacedDigit())
+                if let targets {
+                    let gap = targets.dailyKcal - logged
+                    Text("\(gap >= 0 ? "剩余" : "超出") \(abs(gap), specifier: "%.0f") 千卡")
+                        .font(.headline.monospacedDigit())
+                } else {
+                    Text("暂无目标").font(.headline)
+                }
             }
-            .foregroundStyle(warning ? Color.red : AppleGlassStyle.textPrimary)
         }
         .fitCard()
-    }
-
-    // MARK: - 【总热量缺口超标循证医学警示弹窗】800大卡警戒线
-    private var deficitWarningSheet: some View {
-        // 【UI 01｜修正】紧凑屏幕与大字模式也能滚动读完警示并关闭。
-        ScrollView {
-            HStack(spacing: AppleGlassStyle.spacingXS) {
-                Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(.red)
-                Text("循证医学风险提示").font(.caption2).foregroundColor(.red)
-                Spacer()
-            }
-            .padding(.horizontal, AppleGlassStyle.spacingSM)
-            .padding(.vertical, AppleGlassStyle.spacingXS)
-            .background(Color.red.opacity(0.06))
-
-            VStack(spacing: AppleGlassStyle.spacingSM) {
-                ZStack {
-                    Circle().fill(Color.red.opacity(0.1)).frame(width: 56, height: 56)
-                    Image(systemName: "exclamationmark.triangle.fill").font(.title2).foregroundStyle(.red)
-                }
-
-                Text("总热量缺口过大").font(.headline).foregroundColor(AppleGlassStyle.textPrimary)
-
-                VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                    // 【本次修复｜热量缺口健康语义】警示基于「实际净缺口」（扣除当日饮食摄入）
-                    Text("您当前实际净热量缺口（建议总缺口扣除当日饮食摄入）已超过800大卡，依据《中国超重/肥胖医学营养治疗指南》及多篇减脂循证医学研究：")
-                        .font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    bulletText("长期维持过大热量缺口会降低基础代谢率（BMR），进入代谢适应期后减脂效率大幅下降")
-                    bulletText("热量缺口过度会升高皮质醇水平、扰乱瘦素/饥饿素内分泌调控机制，引发平台期与体重反弹")
-                    bulletText("过于激进的热量缺口容易造成肌肉流失，进一步降低代谢水平，形成恶性循环")
-                    bulletText("女性过大热量缺口还可能引起月经周期紊乱、雌激素水平下降等内分泌问题")
-
-                    Text("建议方案：「适当降低运动时长」或「小幅提高每日饮食摄入热量」，将实际净缺口控制在800大卡以内，维持长期、可持续的健康减脂节奏。")
-                        .font(.subheadline.weight(.medium)).foregroundColor(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(AppleGlassStyle.spacingSM)
-                .background(Color.red.opacity(0.04), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-
-                Divider().padding(.horizontal, -AppleGlassStyle.spacingSM)
-
-                Button {
-                    showDeficitWarning = false
-                } label: {
-                    Text("我知道了").font(.body.weight(.semibold))
-                        .foregroundColor(AppleGlassStyle.onAction)
-                        .frame(maxWidth: .infinity).padding(.vertical, 10)
-                        .background(AppleGlassStyle.accent, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-                }
-            }
-            .padding(AppleGlassStyle.spacingSM)
-            .background(AppleGlassStyle.standard)
-            .clipShape(RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-        }
-        .padding(.horizontal, AppleGlassStyle.spacingMD)
-        .padding(.vertical, AppleGlassStyle.spacingMD)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppleGlassStyle.groupedBackground)
-        .presentationDetents([.medium, .large])
-    }
-
-    private func bulletText(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text("•").font(.subheadline).foregroundColor(.red)
-            Text(text).font(.subheadline).foregroundColor(AppleGlassStyle.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     // 【UI 02｜更新】新增一杯与直接修改总量分开，保留原有手动纠错入口。
@@ -581,6 +455,8 @@ struct SupplementView: View {
                 Section("已饮水总量（L）") {
                     TextField("例如 1.25", text: $waterDraft).keyboardType(.decimalPad)
                     Text(creatineManager.waterDescText).font(.footnote).foregroundStyle(.secondary)
+                    Text("其中随餐饮水 \(creatineManager.mealWaterLiters.formatted()) L。若需调低这部分，请修改饮食记录。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("修改饮水总量")
@@ -591,33 +467,19 @@ struct SupplementView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        guard let amount, amount.isFinite, amount >= 0 else { return }
-                        waterIntakeTodayL = amount
-                        saveSupplementIntake()
+                        guard let amount, amount.isFinite, amount >= creatineManager.mealWaterLiters else { return }
+                        if !creatineManager.update(\.separateWaterL, to: amount - creatineManager.mealWaterLiters) {
+                            writeFailed = true
+                        }
                         editingWater = false
                     }
-                    .disabled(amount.map { !$0.isFinite || $0 < 0 } ?? true)
+                    .disabled(amount.map { !$0.isFinite || $0 < creatineManager.mealWaterLiters } ?? true)
                 }
             }
         }
         .presentationDetents([.medium, .large])
     }
 
-    // MARK: - 【网络层对接】持久化补剂摄入量
-
-    private func saveSupplementIntake() {
-        let data = SupplementIntakeData(
-            proteinPowderG: proteinPowderG,
-            vitaminD3Mcg: vitaminD3Mcg,
-            fishOilMg: fishOilMg,
-            waterIntakeTodayL: waterIntakeTodayL
-        )
-        if let encoded = try? JSONEncoder().encode(data) {
-            UserDefaults.standard.set(encoded, forKey: supplementIntakeStorageKey)
-        }
-        // 【本次修复｜饮水联动】补剂页手动录入饮水量时同步写回共享 key（饮食页读取保持一致）
-        UserDefaults.standard.set(waterIntakeTodayL, forKey: dailyWaterIntakeKey)
-    }
 }
 
 // 【UI 02｜更新】饮水面板只编辑毫升草稿，预览和保存共用同一个换算结果。
@@ -704,14 +566,6 @@ private struct WaterEntrySheet: View {
         .disabled(!adding && milliliters <= 50)
         .accessibilityLabel(adding ? "增加 50 毫升" : "减少 50 毫升")
     }
-}
-
-// MARK: - 补剂摄入持久化模型
-struct SupplementIntakeData: Codable {
-    let proteinPowderG: Double
-    let vitaminD3Mcg: Double
-    let fishOilMg: Double
-    let waterIntakeTodayL: Double
 }
 
 #Preview {

@@ -1,16 +1,11 @@
-"""
-身体数据路由: PUT /api/body, GET /api/body/latest, GET /api/body/history
-支持两种模式：
-1. MySQL 真实读写 — 查 body_records 表
-2. 降级 Mock 模式 — 数据库不可用时返回模拟数据
-"""
-import uuid
-from datetime import datetime
-from fastapi import APIRouter, Query
+"""身体测量数据。失败时不返回虚构记录。"""
+from datetime import datetime, timedelta, timezone
+from fastapi import APIRouter, Query, HTTPException
 from sqlalchemy import select, desc
-
-from app.schemas.body import BodyDataUploadRequest, BodyHistoryResponse, BodyHistoryRecord
-from app.database import get_db
+from sqlalchemy.exc import SQLAlchemyError
+from app.services.record_store import lock_owner, utc_time
+from app.schemas.body import BodyDataUploadRequest, BodyHistoryRecord
+from app.database import async_session_factory
 from app.models.body_record import BodyRecord
 
 router = APIRouter(prefix="/api/body", tags=["身体数据"])
@@ -18,55 +13,41 @@ router = APIRouter(prefix="/api/body", tags=["身体数据"])
 
 @router.put("", response_model=dict)
 async def upload_body(body: BodyDataUploadRequest):
-    """上传身体测量数据（优先写 MySQL，失败降级 mock）"""
     try:
-        async for session in get_db():
-            record = BodyRecord(
-                id=str(uuid.uuid4()),
-                user_id=body.user_id,
-                height_cm=body.height_cm,
-                weight_kg=body.weight_kg,
-                age=body.age,
-                sex=body.sex,
-                chest_cm=body.chest_cm,
-                waist_cm=body.waist_cm,
-                neck_cm=body.neck_cm,
-                hip_cm=body.hip_cm,
-                body_fat_percent=body.body_fat_percent,
-                activity_level=body.activity_level,
-                recorded_at=datetime.fromisoformat(body.recorded_at.replace("Z", "+00:00")),
-            )
-            session.add(record)
-        return {
-            "code": 0,
-            "message": "ok",
-            "data": {
-                "record_id": record.id,
-                "created_at": datetime.now().isoformat(),
-                "success": True,
-            }
-        }
-    except Exception as e:
-        print(f"[body] 数据库写入失败，降级到 mock: {e}")
-
-    from app.services.mock import mock_upload_body
-    data = mock_upload_body()
-    return {"code": 0, "message": "ok", "data": data}
+        async with async_session_factory.begin() as session:
+            await lock_owner(session, body.user_id)
+            values = body.model_dump(exclude={"record_id"})
+            values["recorded_at"] = utc_time(body.recorded_at, preserve_fractions=True)
+            # 同一测量的断网重试沿用 ID，不额外插入历史点，也不修改另一笔测量。
+            record = None
+            if body.record_id is not None:
+                values["id"] = str(body.record_id)
+                record = await session.get(BodyRecord, values["id"])
+                if record is not None and (record.user_id != body.user_id or
+                                           record.recorded_at != values["recorded_at"]):
+                    raise HTTPException(409, "测量编号冲突，请核对记录")
+            if record is None:
+                record = BodyRecord(**values)
+                session.add(record)
+        return {"code": 0, "message": "ok", "data": {
+            "record_id": record.id, "created_at": datetime.now(timezone.utc).isoformat(), "success": True
+        }}
+    except SQLAlchemyError:
+        raise HTTPException(503, "身体数据未确认保存") from None
 
 
 @router.get("/latest", response_model=dict)
 async def get_body_latest(user_id: str = Query("", description="用户 UUID")):
     """获取用户最新一条身体数据"""
     try:
-        async for session in get_db():
+        async with async_session_factory() as session:
             result = await session.execute(
                 select(BodyRecord)
                 .where(BodyRecord.user_id == user_id)
-                .order_by(desc(BodyRecord.recorded_at))
+                .order_by(desc(BodyRecord.recorded_at), desc(BodyRecord.created_at), desc(BodyRecord.id))
                 .limit(1)
             )
             record = result.scalar_one_or_none()
-            break
 
         if record is not None:
             return {
@@ -84,35 +65,29 @@ async def get_body_latest(user_id: str = Query("", description="用户 UUID")):
                     "hip_cm": record.hip_cm,
                     "body_fat_percent": record.body_fat_percent,
                     "activity_level": record.activity_level,
-                    "recorded_at": record.recorded_at.isoformat() if record.recorded_at else "",
+                    "recorded_at": record.recorded_at.isoformat() + "Z" if record.recorded_at else "",
                 }
             }
         return {"code": 0, "message": "ok", "data": None}
-    except Exception as e:
-        print(f"[body] 数据库查询失败，降级到 mock: {e}")
-
-    from app.services.mock import mock_body_history
-    mock = mock_body_history()
-    records = mock.get("records", [])
-    latest = records[-1] if records else {"recorded_at": "", "weight_kg": 0, "body_fat_percent": 0}
-    return {"code": 0, "message": "ok", "data": latest}
+    except SQLAlchemyError:
+        raise HTTPException(503, "身体数据暂不可用") from None
 
 
 @router.get("/history", response_model=dict)
 async def get_body_history(
     user_id: str = Query("", description="用户 UUID"),
-    days: int = Query(30, description="查询天数"),
+    days: int = Query(30, ge=1, le=3660, description="查询天数"),
 ):
     """获取身体数据历史趋势"""
     try:
-        async for session in get_db():
+        async with async_session_factory() as session:
             result = await session.execute(
                 select(BodyRecord)
                 .where(BodyRecord.user_id == user_id)
+                .where(BodyRecord.recorded_at >= datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days))
                 .order_by(BodyRecord.recorded_at.asc())
             )
             records = result.scalars().all()
-            break
 
         if records:
             history = [
@@ -142,9 +117,5 @@ async def get_body_history(
                 }
             }
         return {"code": 0, "message": "ok", "data": {"records": [], "trend": {"weight_change_kg": 0, "body_fat_change_pct": 0}}}
-    except Exception as e:
-        print(f"[body] 数据库查询失败，降级到 mock: {e}")
-
-    from app.services.mock import mock_body_history
-    data = mock_body_history()
-    return {"code": 0, "message": "ok", "data": data}
+    except SQLAlchemyError:
+        raise HTTPException(503, "历史数据暂不可用") from None

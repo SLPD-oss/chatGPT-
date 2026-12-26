@@ -36,7 +36,13 @@ struct TrainView: View {
     @Binding var trainingLog: [TrainingRecordModel]
     var day = Date()
     @EnvironmentObject private var creatineManager: GlobalCreatineManager
-    @AppStorage(AccountScopedStore.scopedKey("dailyWaterIntake_v1")) private var currentWater: Double = 0
+    // 【可靠性 03｜修正】饮水按本地日期汇总。读取旧批次期间若发生编辑，丢弃迟到的响应。
+    private var currentWater: Double { creatineManager.waterTotalLiters }
+    @State private var syncBusy = false
+    @State private var syncFailed = false
+    @State private var trainingRevision = UUID()
+    @State private var medicationCheckUnavailable = false
+    private var pendingKey: String { AccountScopedStore.scopedKey("trainingSyncPending_v1") }
     @State private var enteringWorkout = false
     @State private var demoSamples: [Int] = []
     // 【网络层对接】训练记录持久化 Key
@@ -106,7 +112,20 @@ struct TrainView: View {
     @State private var hiitRestSecondValue: Int = 15
 
     // 【网络层对接】异步从后端识别是否跑步机设备
-    @State private var isTreadmillDevice: Bool = false
+    // 【可靠性 03｜修正】单车和椭圆机不能因为速度框有默认值而套用跑步机公式。
+    private var isTreadmillDevice: Bool {
+        let name = strengthExerciseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let entry = workoutCatalog.entry(named: name) { return entry.commonEquipment.contains("跑步机") }
+        return name.contains("跑步机") || (classifyResult?.action_name == name &&
+            classifyResult?.common_equipment.contains("跑步机") == true)
+    }
+
+    private func checkWristRisk() {
+        if trainingType == .cardio, selectedAerobicSubType == .hiit,
+           classifyResult?.is_high_risk_wrist == true, workoutClassService.isHighBodyFat() {
+            showTFCCRiskAlert = true
+        }
+    }
     // 【网络层对接】存储完整动作分类结果用于展示
     @State private var classifyResult: WorkoutClassifyResponse? = nil
 
@@ -136,6 +155,14 @@ struct TrainView: View {
                     .buttonStyle(.plain)
                     .accessibilityHint("打开月度训练日历")
                     trainingSummary
+                    if medicationCheckUnavailable {
+                        Label("用药检查暂不可用，本次未完成核对。", systemImage: "exclamationmark.circle")
+                            .font(.footnote).foregroundStyle(AppleGlassStyle.amber)
+                    }
+                    if syncFailed {
+                        Button("训练记录待同步，点此重试") { Task { await syncToBackend() } }
+                            .font(.footnote)
+                    }
                     if enteringWorkout {
                         FitRow {
                             Text("记录训练").font(.title2.bold())
@@ -169,21 +196,27 @@ struct TrainView: View {
             stopHrSimulation()
             demoSamples.removeAll()
         }
-        .onChange(of: day) { _, _ in demoSamples.removeAll() }
-        // 【解耦改动】药物风险校验从 GlobalViewManager 迁移至 DrugRiskService
+        .onChange(of: day) { _, _ in
+            stopHrSimulation()
+            hrAuthorizationGranted = false
+            demoSamples.removeAll()
+        }
+        // 【可靠性 03｜修正】检查失败与未命中分别呈现，不把演示记录当作个人在用药物。
         .onAppear {
+            let session = APIClient.shared.sessionID
+            trainingLog = TrainingRecordRepository.loadAll()
             Task {
-                if await drugRiskService.hasHighTendonRiskFromAPI() {
-                    await MainActor.run { showMedicationRiskAlert = true }
+                let result = await drugRiskService.tendonRisk()
+                guard session == APIClient.shared.sessionID else { return }
+                medicationCheckUnavailable = result == .unavailable
+                showMedicationRiskAlert = result == .matched
+            }
+            Task {
+                guard session == APIClient.shared.sessionID else { return }
+                if UserDefaults.standard.bool(forKey: pendingKey) || !TrainingRecordRepository.loadPendingDeletes().isEmpty {
+                    await syncToBackend()
                 }
-            }
-            // 【网络层对接】从本地持久化加载训练记录
-            let saved = TrainingRecordRepository.loadAll()
-            if !saved.isEmpty {
-                trainingLog = saved
-            }
-            // 【网络层对接】从后端加载训练记录
-            Task {
+                guard session == APIClient.shared.sessionID else { return }
                 await loadTrainingFromAPI()
             }
         }
@@ -191,9 +224,22 @@ struct TrainView: View {
         .sheet(isPresented: $showMedicationRiskAlert) {
             MedicationTendonRiskAlertView()
         }
-        // 【网络层对接】异步从后端识别是否跑步机设备
+        // 【可靠性 03｜修正】合并请求并核对当前动作，优先保留用户手选和本地目录的精确匹配。
         .task(id: strengthExerciseName) {
-            isTreadmillDevice = await workoutClassService.isTreadmillDeviceFromAPI(actionName: strengthExerciseName)
+            let name = strengthExerciseName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled,
+                  let result = await workoutClassService.classifyFromAPI(actionName: name),
+                  !Task.isCancelled, result.action_name == strengthExerciseName.trimmingCharacters(in: .whitespacesAndNewlines)
+            else { return }
+            classifyResult = result
+            if !userManuallyAdjusted, workoutCatalog.entry(named: name) == nil,
+               let type = AerobicSubType(apiValue: result.aerobic_sub_type) {
+                trainingType = .cardio
+                selectedAerobicSubType = type
+            }
+            checkWristRisk()
         }
         // 【修复原有Bug】体脂>30% + 手部承重HIIT动作 → TFCC腕损伤风险提示弹窗（纯本地，不依赖RAG）
         .sheet(isPresented: $showTFCCRiskAlert) {
@@ -312,23 +358,7 @@ struct TrainView: View {
                     }
                     .pickerStyle(.segmented)
                     .padding(.bottom, AppleGlassStyle.spacingXS)
-                    // 【本次修复｜业务：TFCC风险弹窗缺少双条件组合调用逻辑，体脂＞30%+高危HIIT动作无弹窗】
-                    // 手动切换有氧子分类时也触发TFCC组合校验，确保切HIIT时已输入的高危动作+高体脂能立即弹窗
-                    // 【解耦改动】workoutClassService 替代 isHighRiskWristHiitAction / isHighBodyFat
-                    .onChange(of: selectedAerobicSubType) {
-                         // 【本次更新】有氧分类切换时启停模拟心率监测（未授权先弹授权页）
-                         if trainingType == .cardio {
-                             requestHrMonitoring()
-                         } else {
-                             stopHrSimulation()
-                         }
-                        Task {
-                            let isHighRisk = await workoutClassService.isHighRiskWristHiitActionFromAPI(actionName: strengthExerciseName)
-                            if isHighRisk && workoutClassService.isHighBodyFat() && selectedAerobicSubType == .hiit {
-                                await MainActor.run { showTFCCRiskAlert = true }
-                            }
-                        }
-                    }
+                    .onChange(of: selectedAerobicSubType) { _, _ in checkWristRisk() }
                 }
 
                 TextField(
@@ -356,7 +386,7 @@ struct TrainView: View {
                         // 精确命中：收起列表并应用联动预选（不强制改写输入框，避免打断输入）
                         if let exact = workoutCatalog.entry(named: trimmed) {
                             workoutSearchResults = []
-                            autoApplyEntry(exact)
+                            if !userManuallyAdjusted { applyEntryPreselection(exact, switchType: true) }
                         } else {
                             workoutSearchResults = matches
                             // 模糊命中：自动应用首个匹配项的轻量预选（不打断输入，尊重手动调整）
@@ -364,32 +394,6 @@ struct TrainView: View {
                                 autoApplyEntry(first)
                             }
                         }
-                    }
-                    guard trainingType == .cardio else { return }
-                    // 【解耦改动】detectAerobicSubType → workoutClassService.detectAerobicSubTypeFromAPI（异步）
-                    Task {
-                        if let detected = await workoutClassService.detectAerobicSubTypeFromAPI(actionName: newValue) {
-                            await MainActor.run { selectedAerobicSubType = detected }
-                        }
-                    }
-                    // 纯本地TFCC双重条件判定：高危手腕动作 + 体脂>30% → 唤起风险弹窗
-                    // 【本次修复｜业务：TFCC风险弹窗缺少双条件组合调用逻辑，体脂＞30%+高危HIIT动作无弹窗】
-                    // 追加第三条件：当前选中有氧子分类必须为HIIT，三条件AND同时满足才弹窗
-                    // 【解耦改动】isHighRiskWristHiitAction → isHighRiskWristHiitActionFromAPI（异步）
-                    Task {
-                        let isHighRisk = await workoutClassService.isHighRiskWristHiitActionFromAPI(actionName: newValue)
-                        if isHighRisk && workoutClassService.isHighBodyFat() && selectedAerobicSubType == .hiit {
-                            await MainActor.run { showTFCCRiskAlert = true }
-                        }
-                    }
-                    // 【网络层对接】获取完整动作分类信息（额外展示数据）
-                    guard trainingType == .strength, !newValue.isEmpty else {
-                        classifyResult = nil
-                        return
-                    }
-                    Task {
-                        let result = await workoutClassService.classifyFromAPI(actionName: newValue)
-                        await MainActor.run { classifyResult = result }
                     }
                 }
             }
@@ -628,7 +632,7 @@ struct TrainView: View {
 
             // 匀速有氧：跑步机模式需要「坡度+速度」两因素参与热量计算，始终展示录入（不再依赖后端识别）
             // 【本次更新】时速支持 0.1 小数步进 + 点击直接填写；坡度支持点击直接填写
-            if selectedAerobicSubType == .steadyCardio {
+            if selectedAerobicSubType == .steadyCardio && isTreadmillDevice {
                 Divider()
                 stepperRowDouble(
                     icon: "speedometer",
@@ -679,7 +683,7 @@ struct TrainView: View {
             heartRateDashboard
 
             // 【四因素更新】匀速跑步机时展示公式计算明细，直观呈现坡度-速度-体重-时长四因素影响
-            if selectedAerobicSubType == .steadyCardio && treadmillSpeedValue > 0 {
+            if selectedAerobicSubType == .steadyCardio && isTreadmillDevice && treadmillSpeedValue > 0 {
                 Text("ACSM 公式 · 速度 \(String(format: "%.1f", treadmillSpeedValue)) km/h · 坡度 \(String(format: "%.0f", treadmillSlopeValue))% · 体重 \(String(format: "%.0f", userWeight)) kg · 时长 \(cardioDurationMinutes) min")
                     .font(.caption2)
                     .foregroundStyle(AppleGlassStyle.textTertiary)
@@ -705,7 +709,7 @@ struct TrainView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.pink)
                     Spacer()
-                    Text("未授权")
+                    Text("未开启")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(AppleGlassStyle.textTertiary)
                         .padding(.horizontal, 8)
@@ -777,19 +781,19 @@ struct TrainView: View {
             VStack(spacing: 8) {
                 hrZoneProgressRow(
                     color: .green,
-                    name: "安全区 <73%",
+                    name: "低区间 <73%",
                     minutes: hrSafeZoneText,
                     isActive: hrZoneColor == .green
                 )
                 hrZoneProgressRow(
                     color: .orange,
-                    name: "脂肪占比下降 73-82%",
+                    name: "中区间 73-82%",
                     minutes: "\(hrFatDropZoneSeconds / 60) 分",
                     isActive: hrZoneColor == .orange
                 )
                 hrZoneProgressRow(
                     color: .red,
-                    name: "糖原快速消耗 >82%",
+                    name: "高区间 >82%",
                     minutes: "\(hrHighZoneSeconds / 60) 分",
                     isActive: hrZoneColor == .red
                 )
@@ -802,13 +806,12 @@ struct TrainView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
             // 5. 底部备注（常驻小字）
-            Text("持续 ≥15 分钟才计入区间统计")
+            Text("仅累计本次演示的模拟样本，不计入真实训练。")
                 .font(.caption2)
                 .foregroundStyle(AppleGlassStyle.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            // 6. 两级告警条（提示级 / 警示级；无告警时渲染空视图）
-            heartRateAlert
+
         }
         .padding(AppleGlassStyle.spacingSM)
         .background(Color(.systemFill).opacity(0.08), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
@@ -879,90 +882,7 @@ struct TrainView: View {
         return "\(safeSeconds / 60) 分"
     }
 
-    // MARK: - 两级告警逻辑（评审确认：提示级单条件 OR / 警示级组合 AND）
-
-    /// 告警条视图：无告警时渲染空视图；提示级（橙）/ 警示级（红）二选一
-    /// 提示级：时长 >90 分钟 OR 持续心率 >82% HRmax（累计 ≥15 分钟）
-    /// 警示级：时长 >90 分钟 AND（空腹状态 / 热量缺口过大 / 蛋白质摄入未达标）
-    /// 数据容错：无饮食数据时跳过蛋白判定，仅可触发提示级，禁止触发警示级
-    @ViewBuilder
-    private var heartRateAlert: some View {
-        // 判定：持续心率 >82% 需累计 ≥15 分钟（900 秒）
-        let sustainedHighHR = hrHighZoneSeconds >= 900
-        let longDuration = cardioDurationMinutes > 90
-
-        // 警示级（组合 AND）：长时长 + 任一营养风险（仅当有饮食数据时判定）
-        if longDuration && evaluateNutritionRisk() {
-            VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                Label("肌肉蛋白分解风险提醒", systemImage: "exclamationmark.triangle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.red)
-                Text("当前有氧时长已超过 90 分钟，且检测到空腹状态 / 热量缺口过大 / 蛋白质摄入未达标。基于现有循证医学文献分析，此训练组合条件下，骨骼肌蛋白分解风险可能上升；建议提高蛋白质摄入，避免空腹长时间有氧。【仅供参考，不做诊疗意见】")
-                    .font(.caption2)
-                    .foregroundStyle(AppleGlassStyle.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-        } else if longDuration || sustainedHighHR {
-            // 提示级（单条件 OR）：长时长 或 持续高心率
-            let reason = longDuration ? "有氧时长偏长" : "心率持续偏高"
-            HStack(spacing: 6) {
-                Image(systemName: "info.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                Text("当前\(reason)，建议留意蛋白质补充，尽量避免空腹开展长时间有氧。【仅供参考，不做诊疗意见】")
-                    .font(.caption2)
-                    .foregroundStyle(AppleGlassStyle.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-        } else {
-            EmptyView()
-        }
-    }
-
-    // MARK: - 饮食联动判定（数据容错：无数据即跳过）
-
-    /// 评估营养风险：空腹 / 热量缺口过大 / 蛋白质摄入未达标
-    /// 数据容错规则：饮食模块无有效记录时返回 false（跳过蛋白判定，禁止触发警示级）
-    private func evaluateNutritionRisk() -> Bool {
-        // 读取今日饮食记录（key 与 DietView 一致）
-        guard let data = UserDefaults.standard.data(forKey: AccountScopedStore.scopedKey("saved_mealRecords_v2")),
-              let records = try? JSONDecoder().decode([MealRecordModel].self, from: data) else {
-            // 无饮食数据：跳过判定（数据容错）
-            return false
-        }
-        // 仅统计今天的记录
-        let todayRecords = records.filter { Calendar.current.isDateInToday($0.createdAt) }
-        // 无今日记录 → 视为数据缺失，跳过判定（不误报）
-        guard !todayRecords.isEmpty else { return false }
-
-        // 蛋白质摄入判定：目标完成度 <60% 视为未达标（目标来自 NutritionTargetsRepository，缺省按 1.6g/kg 体重估算）
-        let macro = MacroSummary.from(todayRecords)
-        let proteinTarget = NutritionTargetsRepository.load()?.proteinG ?? userWeight * 1.6
-        let proteinLow = proteinTarget > 0 && (macro.totalProtein / proteinTarget) < 0.6
-
-        // 热量缺口判定：今日摄入 < BMR×1.2（基础代谢维持水平）的 70% 视为缺口过大（近似）
-        let bmr = PhysiologyCalcTool.calculateBMR(
-            sex: BodyDataRepository.loadOptional()?.sex ?? .male,
-            weightKg: userWeight,
-            heightCm: BodyDataRepository.loadOptional()?.heightCm ?? 170,
-            age: BodyDataRepository.loadOptional()?.age ?? 25
-        )
-        let maintenance = bmr * 1.2
-        let calorieDeficitLarge = macro.totalKcal > 0 && macro.totalKcal < maintenance * 0.7
-
-        // 空腹状态：今日尚无任何饮食记录时间早于当前（简化：今日总摄入为 0 且已过中午）
-        let hour = Calendar.current.component(.hour, from: Date())
-        let fastingNow = macro.totalKcal <= 0 && hour >= 12
-
-        return proteinLow || calorieDeficitLarge || fastingNow
-    }
-
+    // 【可靠性 03｜修正】模拟样本只能用于演示，不能用计划时长或尚未记完的饮食触发个人风险建议。
     // MARK: - 模拟心率 Timer 生命周期
 
     /// 请求开启心率监测：未授权时先弹 Apple Watch 心率授权请求页，同意后启动模拟监测
@@ -980,6 +900,10 @@ struct TrainView: View {
     /// 启动模拟心率监测（仅授权通过后调用）
     private func startHrSimulation() {
         guard !isHrMonitoring else { return }
+        // 【可靠性 03｜修正】每次演示独立计数，停止后不沿用上一场的高区间。
+        hrElapsedSeconds = 0
+        hrFatDropZoneSeconds = 0
+        hrHighZoneSeconds = 0
         isHrMonitoring = true
         demoSamples.removeAll(keepingCapacity: true)
         simulatedHR = 95 + Int.random(in: -5...10)
@@ -1009,10 +933,11 @@ struct TrainView: View {
 
     /// 每秒模拟心率推进：随坡度/速度上调基线、随时间缓慢漂移、叠加小幅波动
     private func tickHrSimulation() {
+        guard isHrMonitoring else { return }
         hrElapsedSeconds += 1
 
         // 基线心率 = 静息 + 运动增量：坡度×2.2 + 速度×3.5（模拟负荷），限幅 60-190
-        let intensityBoost = treadmillSlopeValue * 2.2 + treadmillSpeedValue * 3.5
+        let intensityBoost = isTreadmillDevice ? treadmillSlopeValue * 2.2 + treadmillSpeedValue * 3.5 : 25.0
         let drift = Double(hrElapsedSeconds % 240) * 0.02   // 4 分钟周期的缓慢漂移
         let noise = Double.random(in: -3...3)               // 小幅随机波动
         let target = 60.0 + intensityBoost + drift + noise
@@ -1033,7 +958,7 @@ struct TrainView: View {
     // 【四因素更新】匀速跑步机预估消耗（UI 实时显示用）
     // 坡度-速度-体重-时长四因素共同影响；速度未录入（<=0）时回退原固定系数估算，兼容椭圆机/单车等场景
     private var estimatedCardioKcal: Double {
-        if selectedAerobicSubType == .steadyCardio && treadmillSpeedValue > 0 {
+        if selectedAerobicSubType == .steadyCardio && isTreadmillDevice && treadmillSpeedValue > 0 {
             // ACSM 四因素公式：速度、坡度、体重、时长
             return PhysiologyCalcTool.calcTreadmillKcal(
                 speedKmh: treadmillSpeedValue,
@@ -1056,7 +981,7 @@ struct TrainView: View {
                 weightKg: userWeight
             )
         }
-        if selectedAerobicSubType == .steadyCardio && treadmillSpeedValue > 0 {
+        if selectedAerobicSubType == .steadyCardio && isTreadmillDevice && treadmillSpeedValue > 0 {
             return PhysiologyCalcTool.calcTreadmillKcal(
                 speedKmh: treadmillSpeedValue,
                 gradePct: treadmillSlopeValue,
@@ -1156,10 +1081,10 @@ struct TrainView: View {
                         .font(.caption)
                         .foregroundColor(AppleGlassStyle.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("• 实时展示心率与最大心率百分比，划分安全区（<73%）、脂肪占比下降区（73-82%）、糖原快速消耗警戒区（>82%）")
+                    Text("• 展示模拟心率和各区间累计时间。")
                         .font(.caption)
                         .foregroundColor(AppleGlassStyle.textSecondary)
-                    Text("• 结合运动时长与饮食数据，在特定组合条件下提示骨骼肌蛋白分解风险可能上升（基于公开循证文献统计参考）")
+                    Text("• 模拟数值仅用于预览，不用于判断运动安全或身体恢复程度。")
                         .font(.caption)
                         .foregroundColor(AppleGlassStyle.textSecondary)
                     Text("• 当前为功能演示数据，不接入真实设备；后续接入真实设备时每次采集仍须通过系统底层权限校验")
@@ -1327,19 +1252,18 @@ struct TrainView: View {
     private var quickLogButton: some View {
         Button {
             // 根据分类自动判断写入对应差异化字段
-            // 【四因素更新】跑步机判定改为「匀速有氧且已录入速度>0」，不再依赖后端识别结果，
-            // 保证 UI 展示的时速/坡度一定写入记录字段
-            let isTreadmill = trainingType == .cardio && selectedAerobicSubType == .steadyCardio && treadmillSpeedValue > 0
+            // 【可靠性 03｜修正】器械匹配才写跑步机参数，力量时长按每组约两分钟统一估算。
+            let isTreadmill = trainingType == .cardio && selectedAerobicSubType == .steadyCardio && isTreadmillDevice && treadmillSpeedValue > 0
             let isHiit = trainingType == .cardio && selectedAerobicSubType == .hiit
 
             let record = TrainingRecordModel(
                 exerciseName: strengthExerciseName,
                 trainingType: trainingType,
-                muscleGroups: selectedMuscleGroups,
-                sets: strengthSets,
-                reps: strengthReps,
-                weightKg: strengthWeight,
-                durationMinutes: cardioDurationMinutes,
+                muscleGroups: trainingType == .strength ? selectedMuscleGroups : [],
+                sets: trainingType == .strength ? strengthSets : 0,
+                reps: trainingType == .strength ? strengthReps : 0,
+                weightKg: trainingType == .strength ? strengthWeight : 0,
+                durationMinutes: trainingType == .strength ? strengthSets * 2 : cardioDurationMinutes,
                 estimatedKcal: estimatedKcalForSaving,
                 notes: trainingNote,
                 createdAt: Date(),
@@ -1352,13 +1276,12 @@ struct TrainView: View {
                 targetSubMuscleGroups: trainingType == .strength && !confirmedSubMuscles.isEmpty ? confirmedSubMuscles : nil
             )
             trainingLog.insert(record, at: 0)
+            markTrainingChanged()
             // 【解耦改动】TrainingRecordStorage → TrainingRecordRepository
             TrainingRecordRepository.saveAll(trainingLog)
             // 【网络层对接】云端同步训练记录
             // 【删除同步修复】统一走 syncToBackend()：全量上传（携带本地 id，后端按 id upsert）+ 墓碑删除传播
-            Task {
-                await syncToBackend()
-            }
+            queueSync()
             resetInputFields()
             // 【UI 02｜修正】收起表单前清掉搜索建议，避免再次展开时仍显示上一次匹配。
             workoutSearchResults = []
@@ -1412,8 +1335,9 @@ struct TrainView: View {
         trainingLog.removeAll { $0.id == record.id }
         // 【解耦改动】TrainingRecordStorage → TrainingRecordRepository
         TrainingRecordRepository.delete(record)
+        markTrainingChanged()
         pendingDeleteTraining = nil
-        Task { await syncToBackend() }
+        queueSync()
     }
 
     // MARK: - 当日训练记录过滤
@@ -1451,53 +1375,87 @@ struct TrainView: View {
     // 【删除同步修复】映射时保留后端 record_id（打通删除/更新闭环）；recorded_at 统一按 UTC 解析
     //（后端 naive 字符串无时区，按设备本地时区解析会造成 8 小时错位，破坏幂等键与「今日」过滤）；
     // 拉取改为按 id 合并（后端记录 upsert 到本地、未同步记录保留），并跳过墓碑防止「复活」。
+    @MainActor
     private func loadTrainingFromAPI() async {
-        guard let uid = LoginUserStorage.userId, !uid.isEmpty else { return }
+        guard let uid = LoginUserStorage.userId, let session = APIClient.shared.sessionID,
+              !syncBusy, !UserDefaults.standard.bool(forKey: pendingKey) else { return }
+        let revision = trainingRevision
         do {
-            let resp: TrainingHistoryResponse = try await APIClient.shared.get("/api/training/history?user_id=\(uid)")
-            if !resp.records.isEmpty {
-                let backendRecords = resp.records.map { item -> TrainingRecordModel in
-                    TrainingRecordModel(
-                        id: UUID(uuidString: item.record_id) ?? UUID(),
-                        exerciseName: item.exercise_name,
-                        trainingType: TrainingRecordModel.TrainingType(rawValue: item.training_type) ?? .strength,
-                        sets: item.sets,
-                        reps: item.reps,
-                        weightKg: item.weight_kg,
-                        durationMinutes: item.duration_minutes,
-                        estimatedKcal: item.estimated_kcal,
-                        createdAt: Self.parseBackendDate(item.recorded_at)
-                    )
-                }
-                await MainActor.run {
-                    let pending = TrainingRecordRepository.loadPendingDeletes()
-                    var merged = trainingLog
-                    for backendRecord in backendRecords {
-                        if pending.contains(where: { Self.isSameRecord($0, backendRecord) }) {
-                            continue
-                        }
-                        if let idx = merged.firstIndex(where: { Self.isSameRecord($0, backendRecord) }) {
-                            merged[idx] = backendRecord
-                        } else {
-                            merged.append(backendRecord)
-                        }
-                    }
-                    trainingLog = merged
-                    TrainingRecordRepository.saveAll(merged)
-                    print("[TrainView] 从后端合并 \(backendRecords.count) 条训练记录（合并后 \(merged.count) 条）")
-                }
+            let response: TrainingHistoryResponse = try await APIClient.shared.get("/api/training/history?user_id=\(uid)&days=3660")
+            guard uid == LoginUserStorage.userId, session == APIClient.shared.sessionID,
+                  revision == trainingRevision, !syncBusy else { return }
+            let deleted = Set(response.deleted_ids ?? []).union(TrainingRecordRepository.loadPendingDeletes().map(\.id))
+            var merged = trainingLog.filter { !deleted.contains($0.id) }
+            for item in response.records {
+                guard let id = UUID(uuidString: item.record_id), !deleted.contains(id),
+                      let date = Self.parseBackendDate(item.recorded_at) else { continue }
+                let index = merged.firstIndex { $0.id == id }
+                let detail = item.details ?? index.map { TrainingDetails(merged[$0]) }
+                let type = TrainingRecordModel.TrainingType(rawValue: item.training_type)
+                    ?? (item.training_type == "cardio" ? .cardio : .strength)
+                let record = TrainingRecordModel(
+                    id: id, exerciseName: item.exercise_name, trainingType: type,
+                    muscleGroups: detail?.muscleGroups ?? [], sets: item.sets, reps: item.reps,
+                    weightKg: item.weight_kg, durationMinutes: type == .strength ? item.sets * 2 : item.duration_minutes,
+                    estimatedKcal: item.estimated_kcal, notes: detail?.notes ?? "", createdAt: date,
+                    treadmillSpeed: detail?.treadmillSpeed, treadmillSlope: detail?.treadmillSlope,
+                    hiitGroupCount: detail?.hiitGroupCount, hiitWorkSecond: detail?.hiitWorkSecond,
+                    hiitRestSecond: detail?.hiitRestSecond, targetSubMuscleGroups: detail?.targetSubMuscleGroups
+                )
+                if let index { merged[index] = record } else { merged.append(record) }
             }
+            trainingLog = merged.sorted { $0.createdAt > $1.createdAt }
+            TrainingRecordRepository.saveAll(trainingLog)
         } catch {
-            print("[TrainView] 后端加载训练记录失败: \(error.localizedDescription)")
+            // 读取失败不替换本机历史。
         }
     }
 
-    // MARK: - 【删除同步修复】批量同步到后端
-    /// 将全部训练记录 + 待删除墓碑异步同步到后端 sync/batch。
-    /// 上传携带本地 id（record_id），后端按 (user_id, id) upsert，前后端 id 保持一致；
-    /// 墓碑随 deleted_training_records 上传，后端按 id / 幂等键删除，同步成功后清空墓碑。
+    private func markTrainingChanged() {
+        trainingRevision = UUID()
+        UserDefaults.standard.set(true, forKey: pendingKey)
+    }
+
+    private func queueSync() {
+        let session = APIClient.shared.sessionID
+        Task {
+            guard session == APIClient.shared.sessionID else { return }
+            await syncToBackend()
+        }
+    }
+
+    // 【可靠性 03｜修正】同账号串行提交，每次只移除服务器明确确认的 ID。
+    @MainActor
     private func syncToBackend() async {
-        guard let uid = LoginUserStorage.userId, !uid.isEmpty else { return }
+        guard !syncBusy, let uid = LoginUserStorage.userId, let session = APIClient.shared.sessionID else { return }
+        syncBusy = true
+        defer { syncBusy = false }
+        repeat {
+            let revision = trainingRevision
+            do {
+                let response = try await uploadTraining(uid: uid)
+                guard uid == LoginUserStorage.userId, session == APIClient.shared.sessionID else { return }
+                let done = response.deletedIDs("training")
+                let obsolete = response.obsoleteIDs("training")
+                if !obsolete.isEmpty {
+                    trainingLog.removeAll { obsolete.contains($0.id) }
+                    TrainingRecordRepository.saveAll(trainingLog)
+                }
+                let left = TrainingRecordRepository.loadPendingDeletes().filter { !done.contains($0.id) }
+                TrainingRecordRepository.savePendingDeletes(left)
+                guard revision == trainingRevision else { continue }
+                syncFailed = !left.isEmpty
+                UserDefaults.standard.set(syncFailed, forKey: pendingKey)
+                return
+            } catch {
+                guard session == APIClient.shared.sessionID else { return }
+                syncFailed = true
+                return
+            }
+        } while true
+    }
+
+    private func uploadTraining(uid: String) async throws -> SyncBatchResponse {
         let records = trainingLog
         let pending = TrainingRecordRepository.loadPendingDeletes()
         let syncRecords = records.map { r -> TrainingSyncRecord in
@@ -1509,8 +1467,10 @@ struct TrainView: View {
                 sets: r.sets,
                 reps: r.reps,
                 weight_kg: r.weightKg,
-                duration_minutes: r.durationMinutes,
-                estimated_kcal: r.estimatedKcal
+                // 【可靠性 03｜修正】修正旧力量记录从有氧表单继承的时长。
+                duration_minutes: r.trainingType == .strength ? r.sets * 2 : r.durationMinutes,
+                estimated_kcal: r.estimatedKcal,
+                details: TrainingDetails(r)
             )
         }
         let deletedRecords = pending.map { r -> DeletedTrainingSyncRecord in
@@ -1534,31 +1494,13 @@ struct TrainView: View {
             supplement_records: [],
             sleep_records: []
         )
-        do {
-            let _: SyncBatchResponse = try await APIClient.shared.post("/api/sync/batch", body: body)
-            // 同步成功：清空墓碑（后端已执行删除），失败保留待下次重试
-            await MainActor.run {
-                if !TrainingRecordRepository.loadPendingDeletes().isEmpty {
-                    TrainingRecordRepository.savePendingDeletes([])
-                }
-            }
-            print("[TrainView] 云端同步成功: 上传 \(records.count) 条, 删除 \(deletedRecords.count) 条")
-        } catch {
-            print("[TrainView] 云端同步失败: \(error.localizedDescription)")
-        }
+        return try await APIClient.shared.post("/api/sync/batch", body: body)
     }
 
-    /// 判断两条记录是否为同一条：id 相同，或幂等键 (exerciseName, createdAt) 匹配（秒级容差，兼容本地纳秒精度 vs 后端秒精度）
-    private static func isSameRecord(_ a: TrainingRecordModel, _ b: TrainingRecordModel) -> Bool {
-        if a.id == b.id { return true }
-        guard a.exerciseName == b.exerciseName else { return false }
-        return abs(a.createdAt.timeIntervalSince(b.createdAt)) < 1.0
-    }
-
-    /// 解析后端 recorded_at（兼容 ISO8601 带时区 / 无时区两种格式），失败回退当前时间
+    /// 解析后端 recorded_at（兼容 ISO8601 带时区 / 无时区两种格式），失败时跳过该条
     /// 【删除同步修复】无时区字符串（如 "2026-08-03T05:30:12"）统一按 UTC 解释，
     /// 与后端存储/同步的 recorded_at 语义一致，避免按设备本地时区解析导致时间错位。
-    private static func parseBackendDate(_ raw: String) -> Date {
+    private static func parseBackendDate(_ raw: String) -> Date? {
         let iso = ISO8601DateFormatter()
         if let d = iso.date(from: raw) { return d }
         let fallback = DateFormatter()
@@ -1566,7 +1508,7 @@ struct TrainView: View {
         fallback.timeZone = TimeZone(identifier: "UTC")
         fallback.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         if let d = fallback.date(from: raw) { return d }
-        return Date()
+        return nil
     }
 
     /// 序列化同步时间戳：ISO8601 秒精度（与后端解析保持一致，保证幂等键秒级可比）
