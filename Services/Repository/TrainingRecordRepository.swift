@@ -33,11 +33,14 @@ struct TrainingRecordRepository {
 
     // MARK: - 写入
 
-    /// 将训练记录列表持久化到本地存储（全量覆盖）
-    static func saveAll(_ records: [TrainingRecordModel]) {
-        if let data = try? JSONEncoder().encode(records) {
-            AccountScopedStore.set(data, forKey: storageKey)
-        }
+    // 【交互 04｜修正】原始记录不可读时停止覆盖。将实际保存结果交给录入页面判断。
+    @discardableResult
+    static func saveAll(_ records: [TrainingRecordModel]) -> Bool {
+        let key = storageKey
+        if let old = AccountScopedStore.data(forKey: key),
+           (try? JSONDecoder().decode([TrainingRecordModel].self, from: old)) == nil { return false }
+        guard let data = try? JSONEncoder().encode(records) else { return false }
+        return AccountScopedStore.set(data, forKey: key)
     }
 
     // MARK: - 墓碑（待删除记录，删除传播用）

@@ -23,6 +23,12 @@ struct TrainView: View {
 
     // Strength fields
     @State private var strengthExerciseName: String = ""
+    // 【交互 04｜修正】动作名两类训练都必填。缺项可点击提交定位，保存出错时保留本次编辑。
+    @FocusState private var workoutField: String?
+    @State private var attemptedWorkout = false
+    @State private var workoutFailure: String?
+    private var actionName: EntryName { EntryName(strengthExerciseName, field: "动作名称") }
+    private var noteTooLong: Bool { trainingNote.unicodeScalars.count > 4096 }
     @State private var selectedMuscleGroups: Set<MuscleGroup> = []
     @State private var strengthSets: Int = 3
     @State private var strengthReps: Int = 10
@@ -142,55 +148,23 @@ struct TrainView: View {
     var body: some View {
         // 【UI 02｜更新】首屏先看训练进度和今日动作。原表单在本页按需展开，保留全部风险提示入口。
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    FitHeading(title: "训练", date: nil) {
-                        FitIconButton(title: "训练日历", icon: "calendar") { showTrainingCalendar = true }
-                        FitIconButton(title: "睡眠恢复", icon: "moon") { showSleepRecovery = true }
+            ScrollViewReader { reader in
+                ScrollView { trainingContent }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: workoutField) { _, field in
+                        if attemptedWorkout, let field { reader.scrollTo(field, anchor: .center) }
                     }
-                    Button { showTrainingCalendar = true } label: {
-                        TrainingWeekView(records: trainingLog, day: day, water: currentWater,
-                                         waterTarget: creatineManager.waterTargetLiters)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("打开月度训练日历")
-                    trainingSummary
-                    if medicationCheckUnavailable {
-                        Label("用药检查暂不可用，本次未完成核对。", systemImage: "exclamationmark.circle")
-                            .font(.footnote).foregroundStyle(AppleGlassStyle.amber)
-                    }
-                    if syncFailed {
-                        Button("训练记录待同步，点此重试") { Task { await syncToBackend() } }
-                            .font(.footnote)
-                    }
-                    if enteringWorkout {
-                        FitRow {
-                            Text("记录训练").font(.title2.bold())
-                        } trailing: {
-                            Button("收起") { enteringWorkout = false }
-                                .frame(minWidth: 44, minHeight: 44)
-                        }
-                        trainingTypePicker
-                        trainingInputCard
-                        quickLogButton
-                    } else {
-                        Button { enteringWorkout = true } label: {
-                            Label("记录训练", systemImage: "plus")
-                        }
-                        .buttonStyle(FitPrimaryButtonStyle())
-                    }
-                    trainingLogSection
-                    bottomDisclaimer
-                }
-                .fitPage()
             }
-            .scrollDismissesKeyboard(.interactively)
             .background(AppleGlassStyle.groupedBackground)
             .toolbar(.hidden, for: .navigationBar)
         }
         .sensoryFeedback(.success, trigger: trainingFeedback)
         .onChange(of: enteringWorkout) { _, open in
-            if !open { stopHrSimulation() }
+            if !open {
+                stopHrSimulation()
+                attemptedWorkout = false
+                workoutField = nil
+            }
         }
         .onDisappear {
             stopHrSimulation()
@@ -227,7 +201,7 @@ struct TrainView: View {
         // 【可靠性 03｜修正】合并请求并核对当前动作，优先保留用户手选和本地目录的精确匹配。
         .task(id: strengthExerciseName) {
             let name = strengthExerciseName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { return }
+            guard actionName.error == nil else { return }
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled,
                   let result = await workoutClassService.classifyFromAPI(actionName: name),
@@ -261,6 +235,15 @@ struct TrainView: View {
         .sheet(isPresented: $showHrAuthorization) {
             hrAuthorizationSheet
         }
+        // 【交互 04｜修正】明确区分本机未保存和已保存但待同步。
+        .alert("未能记录训练", isPresented: Binding(
+            get: { workoutFailure != nil },
+            set: { if !$0 { workoutFailure = nil } }
+        )) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(workoutFailure ?? "")
+        }
         // 【本次新增｜训练记录删除】长按删除二次确认弹窗
         .alert("删除这条训练记录？", isPresented: Binding(
             get: { pendingDeleteTraining != nil },
@@ -271,6 +254,50 @@ struct TrainView: View {
         } message: {
             Text("删除后该记录将从今日训练记录与日历中移除，此操作不可撤销。")
         }
+    }
+
+    // 【交互 04｜修正】长表单提交时把缺少的字段滚到可见区域。
+    private var trainingContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            FitHeading(title: "训练", date: nil) {
+                FitIconButton(title: "训练日历", icon: "calendar") { showTrainingCalendar = true }
+                FitIconButton(title: "睡眠恢复", icon: "moon") { showSleepRecovery = true }
+            }
+            Button { showTrainingCalendar = true } label: {
+                TrainingWeekView(records: trainingLog, day: day, water: currentWater,
+                                 waterTarget: creatineManager.waterTargetLiters)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("打开月度训练日历")
+            trainingSummary
+            if medicationCheckUnavailable {
+                Label("用药检查暂不可用，本次未完成核对。", systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(AppleGlassStyle.amber)
+            }
+            if syncFailed {
+                Button("训练记录待同步，点此重试") { Task { await syncToBackend() } }
+                    .font(.footnote)
+            }
+            if enteringWorkout {
+                FitRow {
+                    Text("记录训练").font(.title2.bold())
+                } trailing: {
+                    Button("收起") { enteringWorkout = false }
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                trainingTypePicker
+                trainingInputCard
+                quickLogButton
+            } else {
+                Button { enteringWorkout = true } label: {
+                    Label("记录训练", systemImage: "plus")
+                }
+                .buttonStyle(FitPrimaryButtonStyle())
+            }
+            trainingLogSection
+            bottomDisclaimer
+        }
+        .fitPage()
     }
 
     // 【UI 02｜更新】只汇总今天的动作。没有心率样本时展示实际记录时间分布，不绘制虚构的心率曲线。
@@ -340,7 +367,7 @@ struct TrainView: View {
         VStack(spacing: 16) {
             // Exercise name
             VStack(alignment: .leading, spacing: AppleGlassStyle.spacingXS) {
-                Text("记录动作").font(.headline)
+                Text("动作名称（必填）").font(.headline)
 
                 // 新增有氧子分类切换控件，区分匀速有氧、HIIT间歇训练
                 if trainingType == .cardio {
@@ -372,7 +399,9 @@ struct TrainView: View {
                         .allowsHitTesting(false)
                 }
                 .fitField()
-                .accessibilityLabel("动作名称")
+                .focused($workoutField, equals: "动作名称")
+                .accessibilityLabel("动作名称，必填")
+                .id("动作名称")
                 // 监听输入动作名称，自动匹配关键词库识别有氧分类，识别错误用户可手动切换分类
                 .onChange(of: strengthExerciseName) { _, newValue in
                     classifyResult = nil
@@ -397,6 +426,13 @@ struct TrainView: View {
                     }
                 }
             }
+
+            if attemptedWorkout, let problem = actionName.error {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if actionName.value.isEmpty { quickExercises }
 
             // 【动作搜索】液态玻璃浮层列表（未命中时不显示，保留手动输入兜底）
             if !workoutSearchResults.isEmpty {
@@ -440,10 +476,38 @@ struct TrainView: View {
             }
 
             TextField("备注（选填）", text: $trainingNote, axis: .vertical)
+                .focused($workoutField, equals: "备注")
                 .lineLimit(1...4)
                 .fitField()
+                .id("备注")
         }
         .fitCard()
+    }
+
+    // 【交互 04｜更新】快捷选择走现有动作目录的点选逻辑，自定义动作仍能直接录入。
+    private var quickExercises: some View {
+        let names = trainingType == .strength ? ["深蹲", "杠铃卧推", "硬拉"] :
+            (selectedAerobicSubType == .hiit ? ["跳绳", "登山跑", "波比跳"] : ["慢跑", "跑步机", "椭圆机"])
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(names, id: \.self) { name in
+                    if let entry = workoutCatalog.entry(named: name) {
+                        Button {
+                            workoutField = nil
+                            selectWorkoutEntry(entry)
+                        } label: {
+                            Text(name).font(.subheadline.bold())
+                                .foregroundStyle(AppleGlassStyle.accent)
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(AppleGlassStyle.inset, in: Capsule())
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("选择动作，\(name)")
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - 【动作搜索】目录浮层与联动预选
@@ -1248,51 +1312,77 @@ struct TrainView: View {
         valueInputTarget = nil
     }
 
-    // MARK: - Quick Log Button
+    // 【交互 04｜修正】主按钮始终可用，点击时定位到缺项，不提交空白名称。
     private var quickLogButton: some View {
-        Button {
-            // 根据分类自动判断写入对应差异化字段
-            // 【可靠性 03｜修正】器械匹配才写跑步机参数，力量时长按每组约两分钟统一估算。
-            let isTreadmill = trainingType == .cardio && selectedAerobicSubType == .steadyCardio && isTreadmillDevice && treadmillSpeedValue > 0
-            let isHiit = trainingType == .cardio && selectedAerobicSubType == .hiit
-
-            let record = TrainingRecordModel(
-                exerciseName: strengthExerciseName,
-                trainingType: trainingType,
-                muscleGroups: trainingType == .strength ? selectedMuscleGroups : [],
-                sets: trainingType == .strength ? strengthSets : 0,
-                reps: trainingType == .strength ? strengthReps : 0,
-                weightKg: trainingType == .strength ? strengthWeight : 0,
-                durationMinutes: trainingType == .strength ? strengthSets * 2 : cardioDurationMinutes,
-                estimatedKcal: estimatedKcalForSaving,
-                notes: trainingNote,
-                createdAt: Date(),
-                // 新增：根据分类写入差异化参数
-                treadmillSpeed: isTreadmill ? treadmillSpeedValue : nil,
-                treadmillSlope: isTreadmill ? treadmillSlopeValue : nil,
-                hiitGroupCount: isHiit ? hiitGroupCountValue : nil,
-                hiitWorkSecond: isHiit ? hiitWorkSecondValue : nil,
-                hiitRestSecond: isHiit ? hiitRestSecondValue : nil,
-                targetSubMuscleGroups: trainingType == .strength && !confirmedSubMuscles.isEmpty ? confirmedSubMuscles : nil
-            )
-            trainingLog.insert(record, at: 0)
-            markTrainingChanged()
-            // 【解耦改动】TrainingRecordStorage → TrainingRecordRepository
-            TrainingRecordRepository.saveAll(trainingLog)
-            // 【网络层对接】云端同步训练记录
-            // 【删除同步修复】统一走 syncToBackend()：全量上传（携带本地 id，后端按 id upsert）+ 墓碑删除传播
-            queueSync()
-            resetInputFields()
-            // 【UI 02｜修正】收起表单前清掉搜索建议，避免再次展开时仍显示上一次匹配。
-            workoutSearchResults = []
-            userManuallyAdjusted = false
-            enteringWorkout = false
-            trainingFeedback += 1
-        } label: {
-            Label("记录本次训练", systemImage: "checkmark")
+        VStack(alignment: .leading, spacing: 8) {
+            if let issue = actionName.error {
+                Label(issue, systemImage: "info.circle")
+                    .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+            } else if noteTooLong {
+                Text("备注不能超过 4096 个字符。").font(.footnote).foregroundStyle(.red)
+            }
+            Button(action: submitWorkout) {
+                Label("记录本次训练", systemImage: "checkmark")
+            }
+            .buttonStyle(FitPrimaryButtonStyle())
+            .accessibilityHint(Text(actionName.error ?? "保存到今日动作"))
         }
-        .buttonStyle(FitPrimaryButtonStyle())
-        .disabled(strengthExerciseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private func submitWorkout() {
+        guard enteringWorkout else { return }
+        attemptedWorkout = true
+        guard actionName.error == nil else {
+            workoutField = "动作名称"
+            return
+        }
+        guard !noteTooLong else {
+            workoutField = "备注"
+            return
+        }
+        workoutField = nil
+        guard APIClient.shared.sessionID != nil else {
+            workoutFailure = "当前登录状态不可用，请检查登录状态后重试。"
+            return
+        }
+        // 根据分类自动判断写入对应差异化字段
+        // 【可靠性 03｜修正】器械匹配才写跑步机参数，力量时长按每组约两分钟统一估算。
+        let isTreadmill = trainingType == .cardio && selectedAerobicSubType == .steadyCardio && isTreadmillDevice && treadmillSpeedValue > 0
+        let isHiit = trainingType == .cardio && selectedAerobicSubType == .hiit
+
+        let record = TrainingRecordModel(
+            exerciseName: actionName.value,
+            trainingType: trainingType,
+            muscleGroups: trainingType == .strength ? selectedMuscleGroups : [],
+            sets: trainingType == .strength ? strengthSets : 0,
+            reps: trainingType == .strength ? strengthReps : 0,
+            weightKg: trainingType == .strength ? strengthWeight : 0,
+            durationMinutes: trainingType == .strength ? strengthSets * 2 : cardioDurationMinutes,
+            estimatedKcal: estimatedKcalForSaving,
+            notes: trainingNote,
+            createdAt: Date(),
+            // 新增：根据分类写入差异化参数
+            treadmillSpeed: isTreadmill ? treadmillSpeedValue : nil,
+            treadmillSlope: isTreadmill ? treadmillSlopeValue : nil,
+            hiitGroupCount: isHiit ? hiitGroupCountValue : nil,
+            hiitWorkSecond: isHiit ? hiitWorkSecondValue : nil,
+            hiitRestSecond: isHiit ? hiitRestSecondValue : nil,
+            targetSubMuscleGroups: trainingType == .strength && !confirmedSubMuscles.isEmpty ? confirmedSubMuscles : nil
+        )
+        // 【交互 04｜修正】只有本机成功写入后才刷新今日动作、同步、收起表单并反馈成功。
+        let updated = [record] + trainingLog
+        guard TrainingRecordRepository.saveAll(updated) else {
+            workoutFailure = "本机未能保存，表单已保留。请检查设备空间和本机训练记录后重试。"
+            return
+        }
+        trainingLog = updated
+        markTrainingChanged()
+        queueSync()
+        resetInputFields()
+        workoutSearchResults = []
+        userManuallyAdjusted = false
+        enteringWorkout = false
+        trainingFeedback += 1
     }
 
     // MARK: - Training Log Section

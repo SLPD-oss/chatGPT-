@@ -15,6 +15,8 @@ struct MineView: View {
     // 状态：体重历史记录（本地存储）、更新体重弹窗控制、弹窗内体重输入文本
     @State private var weightHistory: [WeightRecord] = []
     @State private var showWeightUpdate: Bool = false
+    @State private var weightSaveFailed = false
+    @State private var weightNotice: String?
     @State private var weightInputText: String = ""
     // 【本次更新】减脂历程全屏弹窗控制：点击趋势图打开完整减脂历程
     @State private var showWeightTimeline: Bool = false
@@ -280,73 +282,103 @@ struct MineView: View {
         .fitCard()
     }
 
-    // 【UI 02｜更新】薄荷色趋势图按最近 14 次实际称重绘制。点击图表进入原有的补录与编辑历程。
+    // 【交互 04｜更新】趋势入口独立于折线图，零条记录也能补录。摘要按全部历史计算，图表仅绘近 14 次。
     private var weightTrackingSection: some View {
         let recent = Array(weightHistory.suffix(14))
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             FitRow {
                 Text("最近体重").font(.title3.bold())
             } trailing: {
-                if !recent.isEmpty {
-                    Label("近 \(recent.count) 次", systemImage: "chart.xyaxis.line")
-                        .font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
+                Button {
+                    weightSaveFailed = false
+                    weightInputText = bodyData.weightKg > 0 ? String(format: "%.1f", bodyData.weightKg) : ""
+                    showWeightUpdate = true
+                } label: {
+                    Label("更新体重", systemImage: "plus")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(AppleGlassStyle.onAction)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(AppleGlassStyle.action, in: Capsule())
+                        .frame(minHeight: 44)
                 }
+                .buttonStyle(.plain)
             }
             if let last = recent.last {
                 (Text("\(last.weightKg, specifier: "%.1f")").font(.system(.largeTitle, design: .rounded).bold())
                  + Text(" kg").font(.headline))
                     .foregroundStyle(AppleGlassStyle.mint).monospacedDigit()
-                Button { showWeightTimeline = true } label: {
-                    VStack(spacing: 6) {
-                        if recent.count > 1, let first = recent.first {
-                            WeightTrendChart(records: recent).frame(height: 128)
-                            HStack {
-                                Text(first.date, format: .dateTime.month(.twoDigits).day())
-                                Spacer()
-                                Text(last.date, format: .dateTime.month(.twoDigits).day())
-                                Image(systemName: "chevron.right")
-                            }
-                            .font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
-                        } else {
-                            Label("已记录起始体重，查看完整历程", systemImage: "chevron.right")
-                                .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("查看完整减脂历程，最近 \(recent.count) 次体重记录")
-            } else {
-                Text("还没有体重记录").font(.subheadline).foregroundStyle(AppleGlassStyle.textSecondary)
             }
-            // 【可靠性 03｜修正】历史只描述各次测量，用户可明确选择将最近一次用于个人档案。
+
+            Button { showWeightTimeline = true } label: {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chart.xyaxis.line")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("体重趋势与减脂分析").font(.headline)
+                            Text(trendSubtitle).font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.subheadline.bold())
+                    }
+                    .foregroundStyle(AppleGlassStyle.mint)
+                    .padding(14)
+                    .background(AppleGlassStyle.mint.opacity(0.11), in: RoundedRectangle(cornerRadius: 16))
+                    if recent.count > 1 {
+                        WeightTrendChart(records: recent).frame(height: 128)
+                        Text("近 \(recent.count) 次称重")
+                            .font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("体重趋势与减脂分析")
+            .accessibilityValue(Text(trendSubtitle))
+            .accessibilityHint("打开减脂历程，补录历史体重或查看全部记录")
+
+            if !recent.isEmpty { recentMeasurements }
+            if let notice = weightNotice {
+                Label(notice, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(.red)
+            }
             if bodyData.weightKg > 0 {
-                Text("计算使用档案体重 \(bodyData.weightKg, specifier: "%.1f") kg，补录或删除历史不会改变档案。")
+                Text("档案体重 \(bodyData.weightKg, specifier: "%.1f") kg · 补录和删除不改变档案")
                     .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
             }
             if let last = recent.last, last.weightKg != bodyData.weightKg, last.date <= Date() {
-                Button("将最近测量用于档案") {
-                    bodyData.weightKg = last.weightKg
-                    BodyDataRepository.saveAndSync(bodyData)
-                }
+                Button("将最近测量用于档案") { applyWeight(last.weightKg) }
+                    .font(.subheadline.bold()).foregroundStyle(AppleGlassStyle.accent)
+                    .frame(minHeight: 44)
             }
-            Button {
-                weightInputText = bodyData.weightKg > 0 ? String(format: "%.1f", bodyData.weightKg) : ""
-                showWeightUpdate = true
-            } label: {
-                Label("更新体重", systemImage: "plus")
-            }
-            .buttonStyle(FitPrimaryButtonStyle())
         }
         .fitCard()
     }
 
-    // 【UI 01｜修正】体重不合法时直接解释范围，不再关闭弹窗丢失输入。沿用原 20–300 kg 校验。
-    private var parsedWeight: Double? {
-        let raw = weightInputText.replacingOccurrences(of: "，", with: ".").replacingOccurrences(of: ",", with: ".")
-        guard let value = Double(raw), (20...300).contains(value) else { return nil }
-        return value
+    private var trendSubtitle: String {
+        if let trend = WeeklyWeightChange(weightHistory) { return trend.summary }
+        if weightHistory.isEmpty { return "点此补录历史体重，也可以先记录今天的体重。" }
+        return "已记录 \(weightHistory.count) 次 · 首尾相隔至少 7 天即可查看周均变化。"
     }
+
+    // 【交互 04｜更新】恢复最近五次称重，日期和体重同时可见。保留同一天的多次记录。
+    private var recentMeasurements: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(weightHistory.suffix(5).reversed())) { record in
+                    VStack(spacing: 4) {
+                        Text("\(record.weightKg, specifier: "%.1f") kg").font(.subheadline.bold().monospacedDigit())
+                        Text(record.date, format: .dateTime.month().day())
+                            .font(.caption).foregroundStyle(AppleGlassStyle.textSecondary)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(AppleGlassStyle.inset, in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+    }
+
+    private var parsedWeight: Double? { WeightHistoryStore.parse(weightInputText) }
 
     private var weightUpdateSheet: some View {
         NavigationStack {
@@ -356,6 +388,9 @@ struct MineView: View {
                         TextField("体重", text: $weightInputText)
                             .keyboardType(.decimalPad).font(.title2.bold())
                         Text("kg")
+                    }
+                    if weightSaveFailed {
+                        Text("未能保存，请检查本机存储空间及原有体重记录。").foregroundStyle(.red)
                     }
                     if !weightInputText.isEmpty && parsedWeight == nil {
                         Text("请输入 20 到 300 之间的体重。").foregroundStyle(.red)
@@ -381,21 +416,34 @@ struct MineView: View {
 
     private func confirmWeightUpdate() {
         guard let parsed = parsedWeight else { return }
-        // 写入本地体重历史
-        WeightHistoryStore.add(weightKg: parsed)
-        weightHistory = WeightHistoryStore.load()
-        // 同步更新身体数据体重并保存（本地 + 云端），BMI/BMR 等指标联动刷新
-        bodyData.weightKg = parsed
-        let model = bodyData
-        BodyDataRepository.saveAndSync(model)
-        // 关闭弹窗
+        guard let saved = WeightHistoryStore.add(weightKg: parsed) else {
+            weightSaveFailed = true
+            return
+        }
+        weightHistory = saved
+        applyWeight(parsed)
         showWeightUpdate = false
     }
 
-    // MARK: - 加载体重历史（onAppear 调用）
-    // 【可靠性 03｜修正】不再将档案值伪造成今天的测量，删除最后一条不会自动补回。
+    // 【交互 04｜修正】称重成功与档案更新分开确认，避免重复补写一次称重。
+    private func applyWeight(_ weight: Double) {
+        var model = bodyData
+        model.weightKg = weight
+        guard BodyDataRepository.saveAndSync(model) else {
+            weightNotice = "称重已保留，档案未更新。请稍后将最近测量用于档案。"
+            return
+        }
+        bodyData = model
+        weightNotice = nil
+    }
+
     private func loadWeightHistory() {
-        weightHistory = WeightHistoryStore.load()
+        guard let saved = WeightHistoryStore.read() else {
+            weightNotice = "本机称重记录暂时无法读取，已保护原有数据。"
+            return
+        }
+        weightHistory = saved
+        weightNotice = nil
     }
 
     // MARK: - 【本次更新｜深色模式】外观设置区块
@@ -668,15 +716,9 @@ struct WeightTimelineSheet: View {
     // 【本次更新】长按操作状态：目标记录、编辑输入文本、删除二次确认
     // 【本次更新｜更改记录】编辑弹窗改用 .sheet(item: $editingRecord) 驱动，不再需要 showEditSheet
     @State private var editingRecord: WeightRecord? = nil
-    @State private var editWeightText: String = ""
-    // 【本次更新｜更改记录】编辑弹窗可修改日期：当前编辑记录的日期选择状态
-    @State private var editDate: Date = Date()
-    @State private var pendingDelete: WeightRecord? = nil
-
-    // 【本次更新｜历史补录】减脂历程补录入口状态：表单弹窗控制、补录日期、补录体重输入
-    @State private var showBackfillSheet: Bool = false
-    @State private var backfillDate: Date = Date()
-    @State private var backfillWeightText: String = ""
+    @State private var pendingDelete: WeightRecord?
+    @State private var showBackfillSheet = false
+    @State private var deleteFailed = false
 
     var body: some View {
         NavigationStack {
@@ -706,9 +748,7 @@ struct WeightTimelineSheet: View {
                         }
                     }
 
-                    // 【本次更新】每周减脂速度分析报告（以循证研究报告为基础）
-                    // 计算最近 7 天体重变化换算周减重速度，按健康区间分级提示，
-                    // 快/慢/正常三态分别给出文案 + 论文引用 + 合规声明（仅参考，非诊疗建议）
+                    // 【交互 04｜修正】按全部记录的首尾日期计算周均变化，与首页摘要保持一致。
                     weeklyFatLossReport
 
                     // 完整记录列表（日期/体重/环比变化）
@@ -748,9 +788,6 @@ struct WeightTimelineSheet: View {
                             .contextMenu {
                                 Button {
                                     editingRecord = record
-                                    editWeightText = String(format: "%.1f", record.weightKg)
-                                    // 【本次更新｜更改记录】初始化编辑日期为原记录日期
-                                    editDate = record.date
                                 } label: {
                                     Label("更改此记录", systemImage: "pencil")
                                 }
@@ -777,7 +814,12 @@ struct WeightTimelineSheet: View {
             // 改用 .sheet(item:) 绑定：SwiftUI 保证 editingRecord 非 nil 时才呈现，
             // 彻底避免 .sheet(isPresented:) + if let 在 contextMenu 触发时捕获旧值 nil 导致的空白窗口
             .sheet(item: $editingRecord) { record in
-                recordEditSheet(record)
+                WeightHistoryEditor(original: record, records: $records)
+            }
+            .alert("未能删除称重记录", isPresented: $deleteFailed) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("原记录已保留，请检查本机存储后重试。")
             }
             // 【本次更新】长按「删除」弹出的二次确认弹窗
             .alert("删除这条体重记录？", isPresented: Binding(
@@ -797,8 +839,6 @@ struct WeightTimelineSheet: View {
     // 补录后只要有 ≥1 周（7 天）时间跨度的数据即自动生成减脂速度分析报告。
     private var backfillEntryCard: some View {
         Button {
-            backfillDate = Date()
-            backfillWeightText = ""
             showBackfillSheet = true
         } label: {
             HStack(spacing: AppleGlassStyle.spacingSM) {
@@ -809,7 +849,7 @@ struct WeightTimelineSheet: View {
                     Text("补录历史体重")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AppleGlassStyle.textPrimary)
-                    Text("填写往日体重数据（日期 + 体重），已有超过一周的数据即可生成减脂速度分析报告，无需从零开始累积")
+                    Text("选择日期并填写体重。两次称重相隔至少 7 天即可查看周均变化。")
                         .font(.caption2)
                         .foregroundStyle(AppleGlassStyle.textTertiary)
                         .multilineTextAlignment(.leading)
@@ -825,102 +865,8 @@ struct WeightTimelineSheet: View {
         .buttonStyle(.plain)
         // 【本次更新｜历史补录】补录表单弹窗：日期选择 + 体重输入
         .sheet(isPresented: $showBackfillSheet) {
-            backfillSheet
+            WeightHistoryEditor(original: nil, records: $records)
         }
-    }
-
-    // 【本次更新｜历史补录】补录表单弹窗内容
-    private var backfillSheet: some View {
-        VStack(spacing: 0) {
-            // 顶部免责声明条（复用项目统一规范）
-            HStack(spacing: AppleGlassStyle.spacingXS) {
-                Image(systemName: "info.circle").font(.caption2)
-                Text(ComplianceText.alertDisclaimerPrefix).font(.caption2)
-                Spacer()
-            }
-            .foregroundColor(AppleGlassStyle.textTertiary)
-            .padding(.horizontal, AppleGlassStyle.spacingSM)
-            .padding(.vertical, AppleGlassStyle.spacingXS)
-            .background(AppleGlassStyle.ultraThin)
-
-            VStack(spacing: AppleGlassStyle.spacingSM) {
-                Text("补录历史体重")
-                    .font(.headline)
-                    .foregroundColor(AppleGlassStyle.textPrimary)
-
-                // 日期选择器（年月日）
-                DatePicker(
-                    "记录日期",
-                    selection: $backfillDate,
-                    in: ...Date(),
-                    displayedComponents: .date
-                )
-                .font(.subheadline)
-                .foregroundColor(AppleGlassStyle.textPrimary)
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-
-                // 体重输入框
-                HStack(spacing: AppleGlassStyle.spacingXS) {
-                    TextField("体重", text: $backfillWeightText)
-                        .keyboardType(.decimalPad)
-                        .textFieldStyle(.plain)
-                        .font(.title3.weight(.semibold))
-                        .multilineTextAlignment(.center)
-                    Text("kg")
-                        .font(.subheadline)
-                        .foregroundColor(AppleGlassStyle.textTertiary)
-                }
-                .padding(.vertical, AppleGlassStyle.spacingSM)
-                .background(Color(.systemFill).opacity(0.25), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-
-                // 提示：同一天多条记录会各自独立保留
-                Text("提示：同一日期可补录多条记录，将各自独立保留在趋势图中；补录后可长按记录修改或删除。")
-                    .font(.caption2)
-                    .foregroundColor(AppleGlassStyle.textTertiary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, AppleGlassStyle.spacingMD)
-
-                // 保存 / 取消
-                HStack(spacing: AppleGlassStyle.spacingMD) {
-                    Button("取消") { showBackfillSheet = false }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(AppleGlassStyle.textSecondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, AppleGlassStyle.spacingSM)
-                        .background(AppleGlassStyle.thin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-
-                    Button("保存") { confirmBackfill() }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(AppleGlassStyle.onAction)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, AppleGlassStyle.spacingSM)
-                        .background(
-                            RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium)
-                                .fill(validBackfill ? AppleGlassStyle.accent : AppleGlassStyle.accent.opacity(0.4))
-                        )
-                        .disabled(!validBackfill)
-                }
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-            }
-            .padding(.vertical, AppleGlassStyle.spacingMD)
-        }
-        .presentationDetents([.medium])
-        .interactiveDismissDisabled(true)
-    }
-
-    /// 补录输入合法性：体重为有效正数（与体重更新一致 20-300kg 校验）
-    private var validBackfill: Bool {
-        guard let w = Double(backfillWeightText.replacingOccurrences(of: "，", with: ".")) else { return false }
-        return w >= 20 && w <= 300
-    }
-
-    /// 【本次更新｜历史补录】确认补录：写入指定日期体重 → 刷新记录列表 → 关闭表单
-    private func confirmBackfill() {
-        guard let w = Double(backfillWeightText.replacingOccurrences(of: "，", with: ".")) else { return }
-        WeightHistoryStore.add(weightKg: w, at: backfillDate)
-        records = WeightHistoryStore.load()
-        showBackfillSheet = false
     }
 
     /// 统计卡片（起始/当前/累计变化）
@@ -938,109 +884,14 @@ struct WeightTimelineSheet: View {
         .background(AppleGlassStyle.ultraThin, in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
     }
 
-    // MARK: - 【本次更新】记录编辑弹窗（长按「更改此记录」打开）
-    // 支持修改体重值与日期；确认后调用 WeightHistoryStore.update 持久化并刷新绑定
-    private func recordEditSheet(_ record: WeightRecord) -> some View {
-        VStack(spacing: 0) {
-            // 顶部免责声明条（复用项目统一规范）
-            HStack(spacing: AppleGlassStyle.spacingXS) {
-                Image(systemName: "info.circle").font(.caption2)
-                Text(ComplianceText.alertDisclaimerPrefix).font(.caption2)
-                Spacer()
-            }
-            .foregroundColor(AppleGlassStyle.textTertiary)
-            .padding(.horizontal, AppleGlassStyle.spacingSM)
-            .padding(.vertical, AppleGlassStyle.spacingXS)
-            .background(AppleGlassStyle.ultraThin)
-
-            VStack(spacing: AppleGlassStyle.spacingSM) {
-                Text("更改体重记录")
-                    .font(.headline)
-                    .foregroundColor(AppleGlassStyle.textPrimary)
-
-                // 体重输入框
-                HStack(spacing: AppleGlassStyle.spacingXS) {
-                    TextField("体重", text: $editWeightText)
-                        .keyboardType(.decimalPad)
-                        .textFieldStyle(.plain)
-                        .font(.title3.weight(.semibold))
-                        .multilineTextAlignment(.center)
-                    Text("kg")
-                        .font(.subheadline)
-                        .foregroundColor(AppleGlassStyle.textTertiary)
-                }
-                .padding(.vertical, AppleGlassStyle.spacingSM)
-                .background(Color(.systemFill).opacity(0.25), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-
-                // 【本次更新｜更改记录】可修改记录日期（DatePicker 年月日，不可选未来）
-                DatePicker(
-                    "记录日期",
-                    selection: $editDate,
-                    in: ...Date(),
-                    displayedComponents: .date
-                )
-                .font(.subheadline)
-                .foregroundColor(AppleGlassStyle.textPrimary)
-                .padding(.horizontal, AppleGlassStyle.spacingMD)
-
-                Divider()
-                    .padding(.horizontal, -AppleGlassStyle.spacingSM)
-
-                HStack(spacing: 0) {
-                    Button {
-                        editingRecord = nil
-                    } label: {
-                        Text("取消").fontWeight(.medium).frame(maxWidth: .infinity)
-                    }
-                    .foregroundColor(AppleGlassStyle.textSecondary)
-
-                    Rectangle().fill(AppleGlassStyle.textTertiary).frame(width: 0.5, height: 24)
-
-                    Button {
-                        confirmUpdateRecord()
-                    } label: {
-                        Text("保存").fontWeight(.semibold).frame(maxWidth: .infinity)
-                    }
-                    .foregroundColor(AppleGlassStyle.accent)
-                }
-                .padding(.top, AppleGlassStyle.spacingXS)
-            }
-            .padding(AppleGlassStyle.spacingSM)
-            .background(AppleGlassStyle.standard)
-            .clipShape(RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusMedium))
-        }
-        .padding(.horizontal, AppleGlassStyle.spacingMD)
-        .padding(.vertical, AppleGlassStyle.spacingMD)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppleGlassStyle.groupedBackground)
-        // 【本次更新｜更改记录】弹窗高度由固定 height(300) 改为 medium，避免内容被裁切显示为空卡片
-        .presentationDetents([.medium])
-    }
-
-    // MARK: - 【本次更新】删除确认处理
-    // 从本地存储删除目标记录，并同步刷新绑定数据（图表/周报实时更新）
     private func confirmDeleteRecord() {
         guard let record = pendingDelete else { return }
-        WeightHistoryStore.delete(id: record.id)
-        records = WeightHistoryStore.load()
         pendingDelete = nil
-    }
-
-    // MARK: - 【本次更新】更新确认处理
-    // 解析输入体重（20-300kg 合理区间）→ 更新本地存储（体重 + 日期）→ 刷新绑定数据 → 关闭弹窗
-    private func confirmUpdateRecord() {
-        guard let record = editingRecord else { return }
-        // 解析输入文本，支持中文逗号容错；非法/越界输入忽略并关闭
-        guard let parsed = Double(editWeightText.replacingOccurrences(of: "，", with: ".")),
-              (20...300).contains(parsed) else {
-            editingRecord = nil
+        guard let saved = WeightHistoryStore.delete(id: record.id) else {
+            deleteFailed = true
             return
         }
-        // 【本次更新｜更改记录】日期一并更新（editDate 由 DatePicker 绑定）
-        WeightHistoryStore.update(id: record.id, weightKg: parsed, date: editDate)
-        records = WeightHistoryStore.load()
-        editingRecord = nil
+        records = saved
     }
 
     // MARK: - 【本次更新】减脂速度分析报告
@@ -1123,25 +974,19 @@ struct WeightTimelineSheet: View {
     // 阈值依据研究报告：健康 0.5-1 kg/周（CDC/中国指南）；>1.5 kg/周 过快（肌肉流失风险）；
     // <0.5 kg/周 或上升 → 过慢（可能训练懈怠或热量缺口不足）
     private var weeklyFatLossAssessment: (title: String, color: Color, rateText: String, daysCoveredText: String, body: String, citation: String?) {
-        // 数据不足判定：少于 2 条记录或首尾时间跨度不足 7 天
-        guard records.count >= 2,
-              let first = records.first, let last = records.last,
-              let days = Calendar.current.dateComponents([.day], from: first.date, to: last.date).day,
-              days >= 7 else {
+        guard let trend = WeeklyWeightChange(records) else {
             return (
                 title: "数据积累中",
                 color: AppleGlassStyle.textTertiary,
                 rateText: "—",
                 daysCoveredText: "暂无足够数据",
-                body: "记录或补录体重后将生成减脂速度分析。当前数据点或时间跨度不足，请继续定期更新体重（按天或每周固定一天记录均可），或通过「补录历史体重」填写往日数据；任意两次记录的间隔超过一周即可生成分析报告。",
+                body: "至少记录两次体重，首尾日期相隔 7 天或更长。你可以在上方补录历史体重。",
                 citation: nil
             )
         }
 
-        // 周减重速度 = 总变化(kg) / 天数 × 7（负值=减重），基于首尾整体评估
-        // 【本次更新｜按周记录】支持"每周固定一天输入一次"场景（如上周六 98kg → 本周六 97.4kg）：
-        // 任意两条记录首尾跨度 ≥7 天即按总变化折算周速度，无需逐日记录。
-        let weekRate = (last.weightKg - first.weightKg) / Double(days) * 7.0
+        let days = trend.days
+        let weekRate = trend.kgPerWeek
         let rateText = String(format: "%.2f", abs(weekRate))
         let directionText = weekRate < 0 ? "减重" : (weekRate > 0 ? "增重" : "持平")
         let covered = "覆盖 \(days) 天 · \(directionText)"
@@ -1197,6 +1042,70 @@ struct WeightTimelineSheet: View {
         let f = DateFormatter()
         f.dateFormat = "yyyy/M/d HH:mm"
         return f.string(from: date)
+    }
+}
+
+// 【交互 04｜更新】补录和更改使用同一份可滚动表单。失败保留输入，成功刷新图表和周均变化。
+private struct WeightHistoryEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let original: WeightRecord?
+    @Binding var records: [WeightRecord]
+    @State private var date: Date
+    @State private var weight: String
+    @State private var failed = false
+
+    init(original: WeightRecord?, records: Binding<[WeightRecord]>) {
+        self.original = original
+        _records = records
+        _date = State(initialValue: original?.date ?? Date())
+        _weight = State(initialValue: original.map { String($0.weightKg) } ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    DatePicker("记录日期", selection: $date, in: ...Date(), displayedComponents: .date)
+                    HStack {
+                        TextField("体重", text: $weight).keyboardType(.decimalPad)
+                        Text("kg")
+                    }
+                    if !weight.isEmpty && WeightHistoryStore.parse(weight) == nil {
+                        Text("请输入 20 到 300 之间的体重。").foregroundStyle(.red)
+                    }
+                    if failed {
+                        Text("保存失败，输入已保留。请检查本机存储后重试。").foregroundStyle(.red)
+                    }
+                } footer: {
+                    Text("同一天可以记录多次。修改历史不会更改身体档案。长按历程中的记录可更改或删除。")
+                }
+                ComplianceText(text: ComplianceText.alertDisclaimerPrefix)
+            }
+            .navigationTitle(original == nil ? "补录历史体重" : "更改体重记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: save).disabled(WeightHistoryStore.parse(weight) == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func save() {
+        guard let value = WeightHistoryStore.parse(weight) else { return }
+        let saved: [WeightRecord]?
+        if let original {
+            saved = WeightHistoryStore.update(id: original.id, weightKg: value, date: date)
+        } else {
+            saved = WeightHistoryStore.add(weightKg: value, at: date)
+        }
+        guard let saved else { failed = true; return }
+        records = saved
+        dismiss()
     }
 }
 

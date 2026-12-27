@@ -32,24 +32,10 @@ struct DietView: View {
         AccountScopedStore.scopedKey("saved_mealPendingDeletes_v1")
     }
 
-    // Food entry fields
-    @State private var foodName: String = ""
-    @State private var entryMealType: MealType = .breakfast
-    // 【拆分四餐独立数据｜修复多餐共用同一录入变量BUG｜改动：拆分各餐营养素状态变量】
-    /// 四餐独立营养素数据存储字典，键为餐次类型，值为该餐全部8项营养素
-    @State private var allMealsData: [MealType: MealNutrients] = [:]
-    /// 当前编辑面板的8项营养素变量（绑定UI控件，切换餐次时自动保存/加载）
-    @State private var editingProtein: Double = 0
-    @State private var editingFat: Double = 0
-    @State private var editingCarbs: Double = 0
-    // 新增：膳食纤维独立数值变量
-    @State private var editingFiber: Double = 0
-    // 【录入面板新增钠(mg)调节控件】录入面板钠毫克输入变量
-    @State private var editingSodium: Double = 0
-    // 【录入面板新增咖啡因(mg)调节控件】录入面板咖啡因毫克输入变量
-    @State private var editingCaffeine: Double = 0
-    @State private var editingWater: Double = 0
-    @State private var editingSugar: Double = 0
+    // 【交互 04｜修正】切换餐次时保留各自草稿，名称和营养值都绑定到当前餐次。
+    @State private var drafts = MealDrafts()
+    @State private var showValidation = false
+    @State private var entryFailure: String?
     // 【UI 01｜更新】把长表单移入独立面板，未提交的编辑状态留在本页。
     // 【UI 01｜更新】仅主动添加时触发成功反馈，不把后台同步当成用户操作。
     @State private var entryFeedback = 0
@@ -57,12 +43,9 @@ struct DietView: View {
     @State private var showingNutrition = false
     @State private var confirmDailyEntry = false
     @FocusState private var editingField: String?
-    @State private var servingAmount: Double = 1
-    @State private var servingUnit: String = "份"
 
     // 【可靠性 03｜修正】仅在用户确认预览份量后覆盖当前餐次选中的项目。
     @State private var showLookup = false
-    @State private var recognitionSource: String?
     @State private var coffeeMlInput: Double = 0
 
     private var sodiumTotalMg: Double { todayMeals.reduce(0) { $0 + ($1.details?.sodium_mg ?? 0) } }
@@ -306,15 +289,28 @@ struct DietView: View {
         }
     }
 
-    // 【UI 01｜更新】相机演示与估算告知由正在显示的表单呈现，避免和录入面板争用同一个 sheet。
+    // 【交互 04｜更新】录入错误直接显示在表单内，失败不清除草稿。
     private var entrySheet: some View {
         NavigationStack {
-            ScrollView {
-                foodEntryCard.fitPage()
+            ScrollViewReader { reader in
+                ScrollView {
+                    foodEntryCard.fitPage()
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: editingField) { _, field in
+                    if showValidation, let field { reader.scrollTo(field, anchor: .center) }
+                }
             }
-            .scrollDismissesKeyboard(.interactively)
             .background(AppleGlassStyle.groupedBackground)
             .navigationTitle("记录食物")
+            .alert("未能记录饮食", isPresented: Binding(
+                get: { entryFailure != nil },
+                set: { if !$0 { entryFailure = nil } }
+            )) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text(entryFailure ?? "")
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -327,23 +323,22 @@ struct DietView: View {
             }
             // 【可靠性 03｜修正】取消、超时、无匹配均不改变原草稿。
             .sheet(isPresented: $showLookup) {
-                FoodLookupSheet(name: foodName) { grams, values, selected in
-                    if selected.contains(.protein) { editingProtein = values.protein_g * grams / 100 }
-                    if selected.contains(.fat) { editingFat = values.fat_g * grams / 100 }
-                    if selected.contains(.carbs) { editingCarbs = values.carbs_g * grams / 100 }
-                    if selected.contains(.fiber) { editingFiber = values.fiber_g * grams / 100 }
-                    if selected.contains(.sodium) { editingSodium = values.sodium_mg * grams / 100 }
-                    servingAmount = grams
-                    servingUnit = "g"
-                    recognitionSource = "name_example"
+                FoodLookupSheet(name: drafts.current.foodName.value) { grams, values, selected in
+                    var entry = drafts.current
+                    if selected.contains(.protein) { entry.protein = values.protein_g * grams / 100 }
+                    if selected.contains(.fat) { entry.fat = values.fat_g * grams / 100 }
+                    if selected.contains(.carbs) { entry.carbs = values.carbs_g * grams / 100 }
+                    if selected.contains(.fiber) { entry.fiber = values.fiber_g * grams / 100 }
+                    if selected.contains(.sodium) { entry.sodium = values.sodium_mg * grams / 100 }
+                    entry.servingAmount = grams
+                    entry.servingUnit = "g"
+                    entry.source = "name_example"
+                    drafts.current = entry
                 }
             }
             .confirmationDialog("汇总四餐草稿？", isPresented: $confirmDailyEntry, titleVisibility: .visible) {
                 Button("汇总并记录") {
-                    guard quickAddToDailyTotal() else { return }
-                    entryFeedback += 1
-                    selectedMealType = nil
-                    showingEntry = false
+                    submitMeal(combined: true)
                 }
             } message: {
                 Text("将四餐草稿合并为一条加餐记录，完成后清空这四份草稿。")
@@ -351,31 +346,60 @@ struct DietView: View {
         }
     }
 
-    private var foodEntryCard: some View {
-        VStack(spacing: 14) {
-            // 【可靠性 03｜修正】仅查询内置名称示例，不请求相机权限。
-            HStack(spacing: AppleGlassStyle.spacingSM) {
-                TextField("食物名称", text: $foodName)
-                    .focused($editingField, equals: "食物名称")
-                    .fitField()
-                FitIconButton(title: "按名称查营养示例", icon: "magnifyingglass") {
+    // 【交互 04｜更新】先选餐次。切到空餐次时提供显式移动操作，原草稿不会被复制进四餐合计。
+    private var mealPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("餐次", selection: Binding(
+                get: { drafts.selected },
+                set: { meal in
                     editingField = nil
-                    showLookup = true
+                    showValidation = false
+                    drafts.select(meal)
                 }
-                .disabled(foodName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            // 餐次分段选择（中文标签）—【删除餐次栏补剂Tab标签】移除补剂选项
-            Picker("餐次", selection: $entryMealType) {
+            )) {
                 ForEach(MealType.allCases.filter { $0 != .supplement }) { type in
                     Text(type.displayName).tag(type)
                 }
             }
             .pickerStyle(.segmented)
-            // 【UI 01｜修正】切餐直接按旧值保存，避免收起表单或切回标签时把其他餐的草稿写进早餐。
-            .onChange(of: entryMealType) { previous, _ in
-                saveEditingNutrients(to: previous)
-                loadEditingNutrients()
+            if let previous = drafts.moveSource {
+                Button {
+                    drafts.movePrevious()
+                    showValidation = false
+                } label: {
+                    Label("将\(previous.displayName)草稿移到\(drafts.selected.displayName)", systemImage: "arrow.right.circle.fill")
+                        .font(.subheadline.bold()).foregroundStyle(AppleGlassStyle.accent)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(AppleGlassStyle.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var foodEntryCard: some View {
+        let draft = drafts.current
+        return VStack(spacing: 14) {
+            mealPicker
+            HStack(spacing: 10) {
+                TextField("食物名称（必填）", text: $drafts.current.name)
+                    .focused($editingField, equals: "食物名称")
+                    .fitField()
+                FitIconButton(title: "按名称查营养示例", icon: "magnifyingglass") {
+                    guard draft.foodName.error == nil else {
+                        showValidation = true
+                        editingField = "食物名称"
+                        return
+                    }
+                    editingField = nil
+                    showLookup = true
+                }
+            }
+            .id("食物名称")
+            if showValidation, let error = draft.foodName.error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             Text("可按名称查询营养示例，结果需自行核对。碳水含添加糖，不含单列的膳食纤维。")
@@ -385,24 +409,21 @@ struct DietView: View {
 
             // 【UI 01｜修正】逐行排版，数值直接输入或按原步长调节，避免双列控件在窄屏互相遮挡。
             VStack(spacing: 8) {
-                nutrientStepperRow("蛋白质", value: $editingProtein, unit: "g", step: 5)
-                nutrientStepperRow("脂肪", value: $editingFat, unit: "g", step: 5)
-                nutrientStepperRow("碳水", value: $editingCarbs, unit: "g", step: 10)
-                nutrientStepperRow("膳食纤维", value: $editingFiber, unit: "g", step: 2)
+                nutrientStepperRow("蛋白质", value: $drafts.current.protein, unit: "g", step: 5)
+                nutrientStepperRow("脂肪", value: $drafts.current.fat, unit: "g", step: 5)
+                nutrientStepperRow("碳水", value: $drafts.current.carbs, unit: "g", step: 10)
+                nutrientStepperRow("膳食纤维", value: $drafts.current.fiber, unit: "g", step: 2)
                 Divider()
-                nutrientStepperRow("钠", value: $editingSodium, unit: "mg", step: 10)
-                nutrientStepperRow("咖啡因", value: $editingCaffeine, unit: "mg", step: 10)
-                nutrientStepperRow("饮水量", value: $editingWater, unit: "L", step: 0.1)
-                nutrientStepperRow("添加糖", value: $editingSugar, unit: "g", step: 1)
+                nutrientStepperRow("钠", value: $drafts.current.sodium, unit: "mg", step: 10)
+                nutrientStepperRow("咖啡因", value: $drafts.current.caffeine, unit: "mg", step: 10)
+                nutrientStepperRow("饮水量", value: $drafts.current.water, unit: "L", step: 0.1)
+                nutrientStepperRow("添加糖", value: $drafts.current.sugar, unit: "g", step: 1)
             }
             .fitCard()
+            .id(drafts.selected)
 
-            // 【可靠性 03｜修正】不再将已包含在碳水内的添加糖计算两次。
-            let autoKcal = PhysiologyCalcTool.foodEnergy(protein: editingProtein, fat: editingFat,
-                                                        carbs: editingCarbs, fiber: editingFiber)
-            if !draft.isValid {
-                Text("请输入有效的非负数，添加糖不能超过碳水。").font(.footnote).foregroundStyle(.red)
-            }
+            // 【交互 04｜修正】与写入共用同一份草稿热量，保留不重复计算添加糖的规则。
+            let autoKcal = energy(of: draft)
             HStack {
                 Image(systemName: "flame.fill").font(.body).foregroundColor(AppleGlassStyle.accent)
                 Text("热量（自动计算）")
@@ -415,38 +436,30 @@ struct DietView: View {
             .padding(AppleGlassStyle.spacingSM)
             .background(AppleGlassStyle.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: AppleGlassStyle.cornerRadiusSmall))
 
-            // 【拆分四餐独立数据｜改动：添加食物仅保存当前选中餐次的录入数据，不影响其余三餐】添加食物按钮
+            // 【交互 04｜修正】两个提交入口均可点击，按实际阻塞原因提示，不靠灰色让用户猜测。
+            if let reason = entryProblem {
+                Label(reason, systemImage: "info.circle")
+                    .font(.footnote).foregroundStyle(AppleGlassStyle.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Button {
-                let record = MealRecordModel(
-                    foodName: foodName, mealType: entryMealType,
-                    proteinGrams: editingProtein, fatGrams: editingFat, carbsGrams: editingCarbs,
-                    dietaryFiber: editingFiber > 0 ? editingFiber : nil,
-                    kcal: autoKcal, servingAmount: servingAmount, servingUnit: servingUnit,
-                    recognitionSource: recognitionSource, createdAt: Date(),
-                    details: MealDetails(water_l: editingWater, sodium_mg: editingSodium,
-                                         caffeine_mg: editingCaffeine, added_sugar_g: editingSugar,
-                                         serving_amount: servingAmount, serving_unit: servingUnit,
-                                         source: recognitionSource, time_zone: TimeZone.current.identifier)
-                )
-                guard persistMeals([record] + mealRecords) else { return }
-                enqueueSync()
-                resetFoodFields()
-                entryFeedback += 1
-                selectedMealType = nil
-                showingEntry = false
+                submitMeal(combined: false)
             } label: {
-                Label("添加到\(entryMealType.displayName)", systemImage: "checkmark")
+                Label("添加到\(drafts.selected.displayName)", systemImage: "checkmark")
             }
             .buttonStyle(FitPrimaryButtonStyle())
-            .disabled(cannotDecode || foodName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                      foodName.count > 100 || !draft.isValid)
+            .accessibilityHint(Text(entryProblem ?? "保存当前餐次并返回饮食记录"))
 
-            Button("汇总四餐草稿并记录") { confirmDailyEntry = true }
-                .disabled(cannotDecode || !canCombineDrafts)
-                .frame(minHeight: 44)
+            Button("汇总四餐草稿并记录") {
+                editingField = nil
+                if let issue = drafts.summaryIssue { entryFailure = issue }
+                else { confirmDailyEntry = true }
+            }
+            .frame(minHeight: 44)
         }
     }
 
+    @ViewBuilder
     private func nutrientStepperRow(_ label: String, value: Binding<Double>, unit: String, step: Double) -> some View {
         FitRow {
             Text("\(label) (\(unit))").font(.subheadline)
@@ -467,6 +480,11 @@ struct DietView: View {
                     value.wrappedValue += step
                 }
             }
+        }
+        .id(label)
+        if showValidation, let issue = drafts.current.nutrientIssue, issue.field == label {
+            Text(issue.message).font(.footnote).foregroundStyle(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -504,113 +522,64 @@ struct DietView: View {
         ComplianceText(text: "饮食数据仅作个人记录，不构成营养建议。如有特殊饮食需求请咨询注册营养师。记录保存在本机，并随账号同步至服务器，不会用于广告推荐或健康评估报告。")
     }
 
-    private func resetFoodFields() {
-        foodName = ""
-        editingProtein = 0; editingFat = 0; editingCarbs = 0
-        editingFiber = 0
-        editingSodium = 0; editingCaffeine = 0   // 【录入面板新增钠/咖啡因调节控件】重置录入变量
-        editingWater = 0; editingSugar = 0  // 【录入面板新增饮水量/添加糖调节控件】重置录入变量
-        servingAmount = 1
-        servingUnit = "份"
-        recognitionSource = nil
-        // 【修复四餐存储BUG｜改动：重置后自动回写当前餐次的allMealsData，防止切换餐次时旧数据回弹】
-        saveEditingNutrients(to: entryMealType)
+    private var entryProblem: String? {
+        if cannotDecode { return syncMessage ?? "历史数据无法读取，已暂停写入。" }
+        return drafts.current.foodName.error ?? drafts.current.nutrientIssue?.message
     }
 
-    // 【拆分四餐独立数据｜改动：新增四餐独立营养素数据结构 + 存取辅助函数】
-    /// 单餐营养素存储结构体，包含全部8项营养素
-    private struct MealNutrients {
-        var protein: Double = 0
-        var fat: Double = 0
-        var carbs: Double = 0
-        var fiber: Double = 0
-        var sodium: Double = 0
-        var caffeine: Double = 0
-        var water: Double = 0
-        var sugar: Double = 0
-        var name = ""
-        var source: String?
-        var servingAmount = 1.0
-        var servingUnit = "份"
-        var values: [Double] { [protein, fat, carbs, fiber, sodium, caffeine, water, sugar] }
-        var isValid: Bool {
-            values.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1_000_000 } && sugar <= carbs
+    private func energy(of draft: MealDraft) -> Double {
+        PhysiologyCalcTool.foodEnergy(protein: draft.protein, fat: draft.fat, carbs: draft.carbs, fiber: draft.fiber)
+    }
+
+    // 【交互 04｜修正】点提交时检查名称、营养和存储状态。只在明确写入成功后收起表单。
+    private func submitMeal(combined: Bool) {
+        guard showingEntry else { return }
+        if cannotDecode {
+            entryFailure = entryProblem
+            return
         }
-    }
+        if combined {
+            if let issue = drafts.summaryIssue { entryFailure = issue; return }
+        } else {
+            showValidation = true
+            if drafts.current.foodName.error != nil {
+                editingField = "食物名称"
+                return
+            }
+            if let issue = drafts.current.nutrientIssue {
+                editingField = issue.field
+                return
+            }
+        }
 
-    /// 获取指定餐次的已保存营养素数据，不存在时返回全零默认值
-    private func getMealNutrients(_ mealType: MealType) -> MealNutrients {
-        return allMealsData[mealType] ?? MealNutrients()
-    }
-
-    // 【可靠性 03｜修正】分餐保留名称与份量，防止换餐后套用别的草稿来源。
-    private var draft: MealNutrients {
-        MealNutrients(protein: editingProtein, fat: editingFat, carbs: editingCarbs,
-                      fiber: editingFiber, sodium: editingSodium, caffeine: editingCaffeine,
-                      water: editingWater, sugar: editingSugar, name: foodName, source: recognitionSource,
-                      servingAmount: servingAmount, servingUnit: servingUnit)
-    }
-
-    private var canCombineDrafts: Bool {
-        var drafts = allMealsData
-        drafts[entryMealType] = draft
-        return drafts.values.allSatisfy { $0.isValid } &&
-            drafts.values.contains { $0.values.contains { $0 > 0 } }
-    }
-
-    private func saveEditingNutrients(to targetMealType: MealType) {
-        allMealsData[targetMealType] = draft
-    }
-
-    /// 从 allMealsData 加载指定餐次的营养素数据至编辑面板变量，无历史数据时自动归零
-    private func loadEditingNutrients() {
-        let data = getMealNutrients(entryMealType)
-        editingProtein = data.protein
-        editingFat = data.fat
-        editingCarbs = data.carbs
-        editingFiber = data.fiber
-        editingSodium = data.sodium
-        editingCaffeine = data.caffeine
-        editingWater = data.water
-        editingSugar = data.sugar
-        foodName = data.name
-        recognitionSource = data.source
-        servingAmount = data.servingAmount
-        servingUnit = data.servingUnit
-    }
-
-    // 【拆分四餐独立数据｜修复多餐共用同一录入变量BUG｜改动：一键录入汇总四餐全部营养素总和】【新增一键录入全天总摄入按钮与逻辑】无需选择餐次，直接叠加当前录入的全部营养素至全天总摄入
-    private func quickAddToDailyTotal() -> Bool {
-        // 【修复四餐存储BUG｜改动：一键录入前先将当前餐次编辑数据存入对应存储区，确保四餐数据完整】
-        saveEditingNutrients(to: entryMealType)
-        // 汇总早+午+晚+加餐四餐全部营养素总和
-        let breakfastData = getMealNutrients(.breakfast)
-        let lunchData = getMealNutrients(.lunch)
-        let dinnerData = getMealNutrients(.dinner)
-        let snackData = getMealNutrients(.snack)
-        let totalProtein = breakfastData.protein + lunchData.protein + dinnerData.protein + snackData.protein
-        let totalFat = breakfastData.fat + lunchData.fat + dinnerData.fat + snackData.fat
-        let totalCarbs = breakfastData.carbs + lunchData.carbs + dinnerData.carbs + snackData.carbs
-        let totalFiber = breakfastData.fiber + lunchData.fiber + dinnerData.fiber + snackData.fiber
-        let totalSugar = breakfastData.sugar + lunchData.sugar + dinnerData.sugar + snackData.sugar
-        let totalSodium = breakfastData.sodium + lunchData.sodium + dinnerData.sodium + snackData.sodium
-        let totalCaffeine = breakfastData.caffeine + lunchData.caffeine + dinnerData.caffeine + snackData.caffeine
-        let totalWater = breakfastData.water + lunchData.water + dinnerData.water + snackData.water
-        // 四餐总热量汇总
-        let totalKcal = PhysiologyCalcTool.foodEnergy(protein: totalProtein, fat: totalFat,
-                                                      carbs: totalCarbs, fiber: totalFiber)
-        let details = MealDetails(water_l: totalWater, sodium_mg: totalSodium, caffeine_mg: totalCaffeine,
-                                  added_sugar_g: totalSugar, serving_amount: 1, serving_unit: "份",
-                                  source: "combined", time_zone: TimeZone.current.identifier)
-        let record = MealRecordModel(foodName: "四餐汇总录入", mealType: .snack,
-                                     proteinGrams: totalProtein, fatGrams: totalFat, carbsGrams: totalCarbs,
-                                     dietaryFiber: totalFiber > 0 ? totalFiber : nil, kcal: totalKcal,
-                                     recognitionSource: details.source, details: details)
-        guard persistMeals([record] + mealRecords) else { return false }
+        editingField = nil
+        guard let session = loadedSession, session == APIClient.shared.sessionID else {
+            entryFailure = "当前登录状态不可用，未写入这条记录。请检查登录状态后重试。"
+            return
+        }
+        let item = combined ? drafts.totals : drafts.current
+        let source = combined ? "combined" : item.source
+        let details = MealDetails(water_l: item.water, sodium_mg: item.sodium, caffeine_mg: item.caffeine,
+                                  added_sugar_g: item.sugar, serving_amount: item.servingAmount,
+                                  serving_unit: item.servingUnit, source: source, time_zone: TimeZone.current.identifier)
+        let record = MealRecordModel(
+            foodName: combined ? "四餐汇总录入" : item.foodName.value,
+            mealType: combined ? .snack : drafts.selected,
+            proteinGrams: item.protein, fatGrams: item.fat, carbsGrams: item.carbs,
+            dietaryFiber: item.fiber > 0 ? item.fiber : nil, kcal: energy(of: item),
+            servingAmount: item.servingAmount, servingUnit: item.servingUnit,
+            recognitionSource: source, createdAt: Date(), details: details
+        )
+        guard persistMeals([record] + mealRecords) else {
+            entryFailure = "本机未能保存，草稿已保留。请检查设备空间后重试。"
+            return
+        }
         enqueueSync()
-        allMealsData = [:]
-        resetFoodFields()
-        return true
+        if combined { drafts.clearAll() } else { drafts.clearCurrent() }
+        showValidation = false
+        entryFeedback += 1
+        selectedMealType = nil
+        showingEntry = false
     }
 
     // MARK: - 【删除同步修复｜饮食记录删除】确认删除：墓碑式删除

@@ -44,6 +44,7 @@
 		FE1A2B3C4D5E60718293A4B5C /* DrugCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2E1D0C9B8A7F6E5D4C3B2A1 /* DrugCatalog.swift */; };
 		A1B2C3D4E5F60718293A4B5D /* WorkoutCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0E1D2C3B4A5968778695A4B /* WorkoutCatalog.swift */; };
 		B5E2F8A1C3D5071928463B7F /* WeightHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1C3E5A7B9F2041638506A2C /* WeightHistoryStore.swift */; };
+		F104E7A1593648B9A45C21F1 /* RecordEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = F104E7A1593648B9A45C21F2 /* RecordEntry.swift */; };
 		C2D4E6F8A0B1C3D5E7F90123 /* SleepRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B3C9D1E5F2071836495A72 /* SleepRecoveryView.swift */; };
 		C3D5E7F901234567890ABCDEF /* SleepService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3C5D7E9F102938475665748 /* SleepService.swift */; };
 		C48D2BEB20BDA35844203312 /* NutritionTargetsRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 475979A24020C093369F85EF /* NutritionTargetsRepository.swift */; };
@@ -100,6 +101,7 @@
 		F2E1D0C9B8A7F6E5D4C3B2A1 /* DrugCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrugCatalog.swift; sourceTree = "<group>"; };
 		F0E1D2C3B4A5968778695A4B /* WorkoutCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkoutCatalog.swift; sourceTree = "<group>"; };
 		D1C3E5A7B9F2041638506A2C /* WeightHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeightHistoryStore.swift; sourceTree = "<group>"; };
+		F104E7A1593648B9A45C21F2 /* RecordEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordEntry.swift; sourceTree = "<group>"; };
 		AA11BB22CC33DD44EE55FF66 /* LoginUserStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginUserStorage.swift; sourceTree = "<group>"; };
 		ABB530B09A904AEAA6D95D74 /* DrugClassificationService+API.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DrugClassificationService+API.swift"; sourceTree = "<group>"; };
 		ADA83A403537AAD9E942CFDB /* GlobalViewManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalViewManager.swift; sourceTree = "<group>"; };
@@ -139,6 +141,7 @@
 				37FDBBBFBBC85A00C9618B8E /* Records.swift */,
 				20731097F36A3E861B238797 /* DrugDataManager.swift */,
 				D1C3E5A7B9F2041638506A2C /* WeightHistoryStore.swift */,
+				F104E7A1593648B9A45C21F2 /* RecordEntry.swift */,
 			);
 			path = LocalDataManager;
 			sourceTree = "<group>";
@@ -386,6 +389,7 @@
 				FE1A2B3C4D5E60718293A4B5C /* DrugCatalog.swift in Sources */,
 				A1B2C3D4E5F60718293A4B5D /* WorkoutCatalog.swift in Sources */,
 				B5E2F8A1C3D5071928463B7F /* WeightHistoryStore.swift in Sources */,
+				F104E7A1593648B9A45C21F1 /* RecordEntry.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -397,7 +401,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "FitQuant-Info.plist";
@@ -406,7 +410,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.quantref.fit;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -473,7 +477,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "FitQuant-Info.plist";
@@ -482,7 +486,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.quantref.fit;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

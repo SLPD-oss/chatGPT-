@@ -16,69 +16,69 @@ struct WeightRecord: Identifiable, Codable {
     }
 }
 
-// MARK: - WeightHistoryStore
-// 【体重追踪】体重历史本地持久化（受保护文件 + JSON）
-// 遵循项目 Repository 模式：统一封装序列化细节，后续可平滑切换 CoreData/CloudKit
-// key 与项目惯例一致（v1 版本号），保证升级不丢数据
-struct WeightHistoryStore {
+// 【交互 04｜修正】首页和历程共用首尾称重。按本地日期计算，补录的具体时刻不应让第七天少算一天。
+struct WeeklyWeightChange {
+    let days: Int
+    let kgPerWeek: Double
 
-    /// 账号存储 key；
-    /// 【方案A】按当前账号生成作用域 key（{baseKey}_{userId}），未登录不读取业务数据
+    init?(_ records: [WeightRecord], calendar: Calendar = .current) {
+        guard records.count >= 2, let first = records.first, let last = records.last,
+              let span = calendar.dateComponents([.day], from: calendar.startOfDay(for: first.date),
+                                                 to: calendar.startOfDay(for: last.date)).day,
+              span >= 7 else { return nil }
+        days = span
+        kgPerWeek = (last.weightKg - first.weightKg) / Double(span) * 7
+    }
+
+    var summary: String {
+        if kgPerWeek == 0 { return "覆盖 \(days) 天 · 体重持平" }
+        let direction = kgPerWeek < 0 ? "下降" : "上升"
+        return "覆盖 \(days) 天 · 平均每周\(direction) \(String(format: "%.2f", abs(kgPerWeek))) kg"
+    }
+}
+
+// 【交互 04｜修正】无记录与原文件无法解码分别处理，失败时不覆盖历史或报告保存成功。
+struct WeightHistoryStore {
     private static var storageKey: String {
         AccountScopedStore.scopedKey("weightHistory_v1")
     }
 
-    // MARK: - 读取
-
-    /// 读取全部体重记录（按日期升序返回，图表直接用）
-    static func load() -> [WeightRecord] {
-        guard let data = AccountScopedStore.data(forKey: storageKey),
-              let records = try? JSONDecoder().decode([WeightRecord].self, from: data) else {
-            return []
-        }
-        return records.sorted { $0.date < $1.date }
+    static func read() -> [WeightRecord]? {
+        guard let data = AccountScopedStore.data(forKey: storageKey) else { return [] }
+        return (try? JSONDecoder().decode([WeightRecord].self, from: data))?.sorted { $0.date < $1.date }
     }
 
-    // MARK: - 写入
-
-    /// 保存全部体重记录
-    static func save(_ records: [WeightRecord]) {
-        if let data = try? JSONEncoder().encode(records) {
-            AccountScopedStore.set(data, forKey: storageKey)
-        }
+    private static func save(_ records: [WeightRecord]) -> [WeightRecord]? {
+        let ordered = records.sorted { $0.date < $1.date }
+        guard let data = try? JSONEncoder().encode(ordered),
+              AccountScopedStore.set(data, forKey: storageKey) else { return nil }
+        return ordered
     }
 
-    /// 追加一条体重记录：
-    /// 【本次更新】每次更新都新增一个独立数据点，不覆盖任何历史记录，
-    /// 保留完整的减脂历程（即使同一天多次更新也各记为一点，由时间戳区分顺序）。
-    static func add(weightKg: Double, at date: Date = Date()) {
-        var records = load()
+    static func add(weightKg: Double, at date: Date = Date()) -> [WeightRecord]? {
+        guard var records = read(), (20...300).contains(weightKg) else { return nil }
         records.append(WeightRecord(date: date, weightKg: weightKg))
-        save(records)
+        return save(records)
     }
 
-    // MARK: - 【本次更新】记录编辑（删除/更改，供减脂历程长按操作使用）
-
-    /// 按 id 删除一条体重记录（不存在则忽略）
-    static func delete(id: UUID) {
-        var records = load()
+    static func delete(id: UUID) -> [WeightRecord]? {
+        guard var records = read() else { return nil }
         records.removeAll { $0.id == id }
-        save(records)
+        return save(records)
     }
 
-    /// 按 id 更新一条体重记录的体重值与日期（不存在则忽略）
-    static func update(id: UUID, weightKg: Double, date: Date) {
-        var records = load()
-        guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
+    static func update(id: UUID, weightKg: Double, date: Date) -> [WeightRecord]? {
+        guard var records = read(), (20...300).contains(weightKg),
+              let idx = records.firstIndex(where: { $0.id == id }) else { return nil }
         records[idx].weightKg = weightKg
         records[idx].date = date
-        // 更新后按日期重新排序，保证图表顺序正确
-        records.sort { $0.date < $1.date }
-        save(records)
+        return save(records)
     }
 
-    /// 清空全部体重记录（预留：用户重置数据时使用）
-    static func clear() {
-        AccountScopedStore.removeObject(forKey: storageKey)
+    static func parse(_ text: String) -> Double? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "，", with: ".").replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(raw), (20...300).contains(value) else { return nil }
+        return value
     }
 }

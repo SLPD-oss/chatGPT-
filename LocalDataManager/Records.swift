@@ -1,17 +1,12 @@
+import Foundation
+#if canImport(SwiftUI)
 import SwiftUI
+#endif
 
 // MARK: - MealType
 
-enum MealType: String, Codable, CaseIterable, Identifiable {
-    case breakfast = "早餐"
-    case lunch = "午餐"
-    case dinner = "晚餐"
-    case snack = "加餐"
-    case supplement = "补剂"
-
-    var id: String { rawValue }
-    var displayName: String { rawValue }
-
+// 【交互 04｜更新】分餐和草稿逻辑移至 RecordEntry，保留原有显示样式与历史数据格式。
+extension MealType {
     var systemImage: String {
         switch self {
         case .breakfast:  return "sunrise.fill"
@@ -32,6 +27,7 @@ enum MealType: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    #if canImport(SwiftUI)
     var color: Color {
         switch self {
         case .breakfast:  return .orange
@@ -41,6 +37,7 @@ enum MealType: String, Codable, CaseIterable, Identifiable {
         case .supplement: return .mint
         }
     }
+    #endif
 }
 
 // MARK: - MealRecordModel & DietRecord (DietView用)
@@ -139,7 +136,9 @@ enum MuscleGroup: String, Codable, CaseIterable, Identifiable {
         case .fullBody: return "figure.mixed.cardio"
         }
     }
+    #if canImport(SwiftUI)
     var color: Color { Color(.systemBlue) }
+    #endif
 }
 
 // MARK: - TrainingRecordModel (TrainView用)
